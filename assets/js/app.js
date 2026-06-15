@@ -9161,16 +9161,60 @@ ${content}
         const currentStyleArtistTags = computed(() => getImageArtistTags());
 
         // 角色参考图（director reference），返回去掉 data: 前缀的纯 base64
-        const getNaiReferenceBase64 = () => {
+        const getNaiReferenceDataUrl = () => {
             const char = currentCharacter.value;
             if (!char) return '';
             const mode = char.naiRefMode || 'none';
             let dataUrl = '';
             if (mode === 'avatar') dataUrl = char.avatar || '';
             else if (mode === 'custom') dataUrl = char.naiRefImage || '';
-            if (!dataUrl || typeof dataUrl !== 'string') return '';
-            const idx = dataUrl.indexOf('base64,');
-            return idx !== -1 ? dataUrl.substring(idx + 7) : '';
+            return (dataUrl && typeof dataUrl === 'string') ? dataUrl : '';
+        };
+
+        const loadImageElement = (src) => new Promise((resolve, reject) => {
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.onload = () => resolve(img);
+            img.onerror = () => reject(new Error('参考图加载失败'));
+            img.src = src;
+        });
+
+        // 将参考图归一化为 NovelAI director reference 接受的画布尺寸（黑底居中），返回纯 base64(PNG)。
+        // 迁移自前端 normalizeNaiRefImage；不做归一化会导致 “Error encoding v4 director references: 400”。
+        const normalizeNaiRefImage = async (dataUrl) => {
+            const image = await loadImageElement(dataUrl);
+            const width = image.naturalWidth || image.width;
+            const height = image.naturalHeight || image.height;
+            if (!width || !height) throw new Error('参考图尺寸无效');
+
+            const ratio = width / height;
+            let canvasWidth = 1472;
+            let canvasHeight = 1472;
+            if (ratio >= 1.5) {
+                canvasWidth = 1536;
+                canvasHeight = 1024;
+            } else if (ratio <= 2 / 3) {
+                canvasWidth = 1024;
+                canvasHeight = 1536;
+            }
+
+            const scale = Math.min(canvasWidth / width, canvasHeight / height);
+            const drawWidth = width * scale;
+            const drawHeight = height * scale;
+            const offsetX = (canvasWidth - drawWidth) / 2;
+            const offsetY = (canvasHeight - drawHeight) / 2;
+
+            const canvas = document.createElement('canvas');
+            canvas.width = canvasWidth;
+            canvas.height = canvasHeight;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) throw new Error('无法创建画布上下文');
+
+            ctx.fillStyle = '#000000';
+            ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+            ctx.drawImage(image, offsetX, offsetY, drawWidth, drawHeight);
+
+            return canvas.toDataURL('image/png').split(',')[1];
         };
 
         const getNaiReferenceKey = () => {
@@ -9234,11 +9278,21 @@ ${content}
             throw new Error('响应中未找到 PNG 图片');
         };
 
-        const buildNaiPayload = (prompt) => {
+        const buildNaiPayload = async (prompt) => {
             const { width, height } = naiDimensions(settings.imageSize);
             const artist = getImageArtistTags();
             const positive = [artist, prompt].filter(s => s && String(s).trim()).join(', ') + ', very aesthetic, masterpiece, no text';
-            const refBase64 = getNaiReferenceBase64();
+            const refDataUrl = getNaiReferenceDataUrl();
+            let refBase64 = '';
+            if (refDataUrl) {
+                try {
+                    // 必须归一化到 NovelAI 接受的画布尺寸，否则 director reference 报 400
+                    refBase64 = await normalizeNaiRefImage(refDataUrl);
+                } catch (e) {
+                    console.warn('[NovelAI] 参考图处理失败，将忽略参考图继续生成:', e);
+                    refBase64 = '';
+                }
+            }
 
             const parameters = {
                 params_version: 3,
@@ -9309,7 +9363,7 @@ ${content}
             if (!apiUrl) throw new Error('未配置 NovelAI 接口地址');
             if (!apiKey) throw new Error('未配置 NovelAI API Key');
 
-            const payload = buildNaiPayload(prompt);
+            const payload = await buildNaiPayload(prompt);
             const response = await fetch(apiUrl, {
                 method: 'POST',
                 headers: {
