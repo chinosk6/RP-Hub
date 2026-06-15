@@ -295,6 +295,17 @@
                     </svg>
                     <span v-show="!isSidebarCollapsed" class="whitespace-nowrap overflow-hidden">正则脚本</span>
                 </button>
+                <button @click="currentView = 'gallery'; closeMobileMenu()"
+                    title="图片资源库"
+                    :class="['sidebar-nav-button flex items-center rounded-xl transition-all duration-200 font-medium', currentView === 'gallery' ? 'bg-primary-50 text-primary-700' : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900', isSidebarCollapsed ? 'w-12 h-12 mx-auto justify-center p-0' : 'w-full px-3 py-2.5']">
+                    <svg class="w-5 h-5" :class="isSidebarCollapsed ? 'mr-0' : 'mr-3'" fill="none" stroke="currentColor"
+                        viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                            d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z">
+                        </path>
+                    </svg>
+                    <span v-show="!isSidebarCollapsed" class="whitespace-nowrap overflow-hidden">图片资源库</span>
+                </button>
                 <button @click="currentView = 'settings'; closeMobileMenu()"
                     title="设置"
                     :class="['sidebar-nav-button flex items-center rounded-xl transition-all duration-200 font-medium', currentView === 'settings' ? 'bg-primary-50 text-primary-700' : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900', isSidebarCollapsed ? 'w-12 h-12 mx-auto justify-center p-0' : 'w-full px-3 py-2.5']">
@@ -837,6 +848,19 @@
                                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                                                     d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15">
                                                 </path>
+                                            </svg>
+                                        </button>
+                                        <button v-if="messageHasGenImages(msg)"
+                                            @click="regenerateMessageImages(index)"
+                                            class="p-1 md:p-1.5 text-gray-500 hover:text-primary-600 bg-white/90 backdrop-blur-sm rounded-full border border-gray-200/60 shadow-sm hover:bg-white hover:scale-105 hover:shadow transition-all msg-action-btn"
+                                            title="重新生成图片">
+                                            <svg class="w-3.5 h-3.5 md:w-4 md:h-4" fill="none" stroke="currentColor"
+                                                viewBox="0 0 24 24">
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                    d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z">
+                                                </path>
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                    d="M20 4v4h-4" />
                                             </svg>
                                         </button>
                                         <button @click="editMessage(index)"
@@ -2438,6 +2462,133 @@
                     </div>
 
                 </div>
+            </div>
+
+            <!-- Image Gallery View -->
+            <div v-if="currentView === 'gallery'" class="p-4 md:p-6 h-full overflow-y-auto animate-fade-in">
+                <div class="flex justify-between items-center mb-4 md:mb-6">
+                    <div class="flex items-center min-w-0">
+                        <button @click="toggleMobileMenu"
+                            class="md:hidden mr-3 text-gray-500 active:text-gray-700 transition-colors flex-shrink-0">
+                            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                    d="M4 6h16M4 12h16m-7 6h7"></path>
+                            </svg>
+                        </button>
+                        <h2 class="text-xl md:text-2xl font-bold text-gray-800 flex items-center min-w-0">
+                            <svg class="w-6 h-6 md:w-7 md:h-7 mr-2 text-primary-600 flex-shrink-0" fill="none"
+                                stroke="currentColor" viewBox="0 0 24 24">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                    d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z">
+                                </path>
+                            </svg>
+                            <span class="truncate">图片资源库</span>
+                        </h2>
+                    </div>
+                    <button @click="loadGalleryImages(true)"
+                        class="p-2.5 bg-white hover:bg-gray-50 text-gray-600 rounded-xl border border-gray-200 transition-all shadow-sm active:scale-95 flex-shrink-0"
+                        title="刷新">
+                        <svg class="w-5 h-5" :class="{ 'animate-spin': galleryLoading }" fill="none"
+                            stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15">
+                            </path>
+                        </svg>
+                    </button>
+                </div>
+
+                <!-- Storage + Toolbar -->
+                <div class="bg-white rounded-2xl border border-gray-200 shadow-sm p-4 mb-4">
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <div class="text-sm text-gray-600">
+                            <span class="font-bold text-gray-800">{{ galleryTotal }}</span> 张图片
+                            <span class="text-gray-400 mx-1">·</span>
+                            已占用
+                            <span class="font-medium text-gray-700">{{ formatBytes(galleryStorage.usage) }}</span>
+                            <span v-if="galleryStorage.quota" class="text-gray-400"> / {{ formatBytes(galleryStorage.quota) }}</span>
+                        </div>
+                        <div class="flex items-center gap-2 flex-wrap">
+                            <button @click="toggleGallerySelectMode"
+                                :class="['px-3 py-1.5 rounded-lg text-sm font-medium border transition-all active:scale-95', gallerySelectMode ? 'bg-primary-600 text-white border-primary-600' : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50']">
+                                {{ gallerySelectMode ? '退出选择' : '选择' }}
+                            </button>
+                            <template v-if="gallerySelectMode">
+                                <button @click="selectAllGallery"
+                                    class="px-3 py-1.5 rounded-lg text-sm font-medium bg-white text-gray-600 border border-gray-200 hover:bg-gray-50 transition-all active:scale-95">
+                                    全选
+                                </button>
+                                <button @click="deleteSelectedGalleryImages" :disabled="gallerySelectedIds.length === 0"
+                                    class="px-3 py-1.5 rounded-lg text-sm font-medium bg-red-500 text-white border border-red-500 hover:bg-red-600 transition-all active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed">
+                                    删除 ({{ gallerySelectedIds.length }})
+                                </button>
+                            </template>
+                            <button v-else @click="clearAllGalleryImages" :disabled="galleryTotal === 0"
+                                class="px-3 py-1.5 rounded-lg text-sm font-medium bg-white text-red-500 border border-red-200 hover:bg-red-50 transition-all active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed">
+                                清空
+                            </button>
+                        </div>
+                    </div>
+                    <div v-if="galleryStorage.quota" class="mt-3 w-full h-1.5 bg-gray-100 rounded-full overflow-hidden">
+                        <div class="h-full bg-primary-500 rounded-full transition-all"
+                            :style="{ width: Math.min(100, (galleryStorage.usage / galleryStorage.quota * 100)) + '%' }">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Empty State -->
+                <div v-if="galleryImages.length === 0 && !galleryLoading"
+                    class="flex flex-col items-center justify-center py-20 text-gray-400">
+                    <svg class="w-16 h-16 mb-4 opacity-40" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
+                            d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z">
+                        </path>
+                    </svg>
+                    <p class="text-sm font-medium">还没有保存的图片</p>
+                    <p class="text-xs mt-1 text-gray-300">使用 NovelAI 官方接口自动生图后，图片会自动保存到这里</p>
+                </div>
+
+                <!-- Image Grid -->
+                <div v-else class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2 md:gap-3">
+                    <div v-for="img in galleryImages" :key="img.id"
+                        @click="onGalleryImageClick(img)"
+                        :class="['relative rounded-xl overflow-hidden bg-gray-100 cursor-pointer group select-none aspect-square border transition-all', gallerySelectMode && isGallerySelected(img.id) ? 'border-primary-500 ring-2 ring-primary-400' : 'border-gray-200 hover:border-gray-300']">
+                        <img :src="img.src" loading="lazy" alt="生成图片"
+                            class="w-full h-full object-cover" draggable="false">
+                        <div v-if="gallerySelectMode"
+                            class="absolute inset-0 bg-black/0 group-active:bg-black/10 transition-colors">
+                            <div :class="['absolute top-2 right-2 w-6 h-6 rounded-full border-2 flex items-center justify-center transition-all', isGallerySelected(img.id) ? 'bg-primary-500 border-primary-500' : 'bg-white/70 border-white']">
+                                <svg v-if="isGallerySelected(img.id)" class="w-4 h-4 text-white" fill="none"
+                                    stroke="currentColor" viewBox="0 0 24 24">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="3"
+                                        d="M5 13l4 4L19 7"></path>
+                                </svg>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Load More -->
+                <div v-if="galleryHasMore" class="flex justify-center mt-5">
+                    <button @click="loadMoreGalleryImages" :disabled="galleryLoading"
+                        class="px-5 py-2.5 bg-white hover:bg-gray-50 text-gray-700 font-medium rounded-xl border border-gray-200 shadow-sm transition-all active:scale-95 disabled:opacity-50">
+                        {{ galleryLoading ? '加载中…' : '加载更多' }}
+                    </button>
+                </div>
+            </div>
+
+            <!-- Image Gallery Preview Overlay -->
+            <div v-if="galleryPreviewSrc" @click="galleryPreviewSrc = ''"
+                class="fixed inset-0 z-[95] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 animate-fade-in"
+                style="touch-action: none;">
+                <img :src="galleryPreviewSrc" alt="预览"
+                    class="max-w-full max-h-full object-contain rounded-lg shadow-2xl">
+                <button @click.stop="galleryPreviewSrc = ''"
+                    class="absolute top-4 right-4 w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center transition-all active:scale-95">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12">
+                        </path>
+                    </svg>
+                </button>
             </div>
 
             <!-- Presets View -->

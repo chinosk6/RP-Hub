@@ -9097,6 +9097,129 @@ ${content}
         const naiImageCache = new Map();
         // 串行队列：NovelAI 对并发较敏感，等价于 Go 中 channel 信号量 (容量 1)
         let _naiQueue = Promise.resolve();
+        const enqueueNai = (fn) => {
+            const run = _naiQueue.then(fn);
+            _naiQueue = run.then(() => { }, () => { });
+            return run;
+        };
+
+        // ---- 生成图片的本地持久化（独立 IndexedDB，避免触碰主库版本） ----
+        const NAI_IMG_DB = 'RPHubImageDB';
+        const NAI_IMG_STORE = 'images';
+        // 图库版本号：每次新增/删除图片自增，供图库视图响应式刷新
+        const imageLibraryVersion = ref(0);
+
+        const openImageDB = () => new Promise((resolve, reject) => {
+            const req = indexedDB.open(NAI_IMG_DB, 1);
+            req.onupgradeneeded = () => {
+                const db = req.result;
+                if (!db.objectStoreNames.contains(NAI_IMG_STORE)) {
+                    const store = db.createObjectStore(NAI_IMG_STORE, { keyPath: 'id' });
+                    store.createIndex('createdAt', 'createdAt', { unique: false });
+                }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+
+        // 稳定哈希：用于把「提示词+风格+尺寸+参考图」映射为持久化主键
+        const naiHashKey = (str) => {
+            let h1 = 5381;
+            let h2 = 52711;
+            for (let i = 0; i < str.length; i++) {
+                const c = str.charCodeAt(i);
+                h1 = (Math.imul(h1, 33) ^ c) >>> 0;
+                h2 = (Math.imul(h2, 33) ^ c) >>> 0;
+            }
+            return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0') + '_' + str.length.toString(16);
+        };
+
+        const imgDbGetBlob = async (id) => {
+            const db = await openImageDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(NAI_IMG_STORE, 'readonly');
+                const r = tx.objectStore(NAI_IMG_STORE).get(id);
+                r.onsuccess = () => { db.close(); resolve(r.result ? r.result.blob : null); };
+                r.onerror = () => { db.close(); reject(r.error); };
+            });
+        };
+        const imgDbSave = async (id, model, prompt, blob) => {
+            const db = await openImageDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(NAI_IMG_STORE, 'readwrite');
+                tx.objectStore(NAI_IMG_STORE).put({ id, model: model || '', prompt: prompt || '', blob, createdAt: Date.now() });
+                tx.oncomplete = () => { db.close(); resolve(); };
+                tx.onerror = () => { db.close(); reject(tx.error); };
+            });
+        };
+        const imgDbCount = async () => {
+            const db = await openImageDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(NAI_IMG_STORE, 'readonly');
+                const r = tx.objectStore(NAI_IMG_STORE).count();
+                r.onsuccess = () => { db.close(); resolve(r.result); };
+                r.onerror = () => { db.close(); reject(r.error); };
+            });
+        };
+        // 按创建时间倒序分页加载，返回 { id, model, prompt, createdAt, src(objectURL) }
+        const imgDbLoad = async (offset, limit) => {
+            const db = await openImageDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(NAI_IMG_STORE, 'readonly');
+                const index = tx.objectStore(NAI_IMG_STORE).index('createdAt');
+                const results = [];
+                let skipped = 0;
+                const request = index.openCursor(null, 'prev');
+                request.onsuccess = () => {
+                    const cursor = request.result;
+                    if (!cursor || results.length >= limit) {
+                        db.close();
+                        resolve(results);
+                        return;
+                    }
+                    if (skipped < offset) {
+                        skipped++;
+                        cursor.continue();
+                        return;
+                    }
+                    const rec = cursor.value;
+                    results.push({
+                        id: rec.id,
+                        model: rec.model || '',
+                        prompt: rec.prompt || '',
+                        createdAt: rec.createdAt || 0,
+                        src: URL.createObjectURL(rec.blob)
+                    });
+                    cursor.continue();
+                };
+                request.onerror = () => { db.close(); reject(request.error); };
+            });
+        };
+        const imgDbDelete = async (id) => {
+            const db = await openImageDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(NAI_IMG_STORE, 'readwrite');
+                tx.objectStore(NAI_IMG_STORE).delete(id);
+                tx.oncomplete = () => { db.close(); resolve(); };
+                tx.onerror = () => { db.close(); reject(tx.error); };
+            });
+        };
+        const imgDbClear = async () => {
+            const db = await openImageDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(NAI_IMG_STORE, 'readwrite');
+                tx.objectStore(NAI_IMG_STORE).clear();
+                tx.oncomplete = () => { db.close(); resolve(); };
+                tx.onerror = () => { db.close(); reject(tx.error); };
+            });
+        };
+        const imgStorageEstimate = async () => {
+            if (navigator.storage && navigator.storage.estimate) {
+                const est = await navigator.storage.estimate();
+                return { usage: est.usage || 0, quota: est.quota || 0 };
+            }
+            return { usage: 0, quota: 0 };
+        };
 
         const naiSecureSeed = () => {
             const minRange = 1000000000;
@@ -9238,8 +9361,8 @@ ${content}
             return new Uint8Array(buf);
         };
 
-        // 从 NovelAI 返回的 zip 中取出 PNG，返回 objectURL
-        const extractPngObjectUrlFromZip = async (arrayBuffer) => {
+        // 从 NovelAI 返回的 zip 中取出 PNG，返回 Blob
+        const extractPngBlobFromZip = async (arrayBuffer) => {
             const data = new Uint8Array(arrayBuffer);
             const dv = new DataView(arrayBuffer);
             const len = data.length;
@@ -9273,7 +9396,7 @@ ${content}
                 if (method === 0) raw = comp;
                 else if (method === 8) raw = await naiInflateRaw(comp);
                 else throw new Error('不支持的压缩方式: ' + method);
-                return URL.createObjectURL(new Blob([raw], { type: 'image/png' }));
+                return new Blob([raw], { type: 'image/png' });
             }
             throw new Error('响应中未找到 PNG 图片');
         };
@@ -9389,43 +9512,72 @@ ${content}
 
             const buf = await response.arrayBuffer();
             if (!buf || buf.byteLength === 0) throw new Error('NovelAI 返回了空响应');
-            return await extractPngObjectUrlFromZip(buf);
+            return await extractPngBlobFromZip(buf);
         };
 
-        // 带缓存 + 串行队列的生成入口
-        const generateNaiImage = (prompt) => {
-            const key = JSON.stringify({
-                p: prompt,
-                style: settings.imageStyle,
-                custom: settings.customImageArtists,
-                size: settings.imageSize,
-                model: settings.naiModel,
-                url: settings.naiApiUrl,
-                ref: getNaiReferenceKey()
-            });
-            const cached = naiImageCache.get(key);
-            if (cached) {
-                if (cached.status === 'done') return Promise.resolve(cached.url);
-                if (cached.status === 'pending') return cached.promise;
-                // status === 'error' 时不提前返回，落到下方重新生成
+        const naiCacheKey = (prompt) => JSON.stringify({
+            p: prompt,
+            style: settings.imageStyle,
+            custom: settings.customImageArtists,
+            size: settings.imageSize,
+            model: settings.naiModel,
+            url: settings.naiApiUrl,
+            ref: getNaiReferenceKey()
+        });
+
+        const rememberNaiUrl = (key, url) => {
+            // 简易 LRU：超出上限时回收最早的 objectURL（持久化层仍保留，再次显示会从 IndexedDB 重建）
+            if (naiImageCache.size > 80) {
+                const oldestKey = naiImageCache.keys().next().value;
+                const oldest = naiImageCache.get(oldestKey);
+                if (oldest && oldest.url) URL.revokeObjectURL(oldest.url);
+                naiImageCache.delete(oldestKey);
+            }
+            naiImageCache.set(key, { status: 'done', url });
+        };
+
+        // 带「内存缓存 → 本地持久化 → 调用接口」三级回退的生成入口
+        // options.force=true 时跳过缓存与持久化，强制重新生成（用于“重新生成图片”）
+        const generateNaiImage = (prompt, options = {}) => {
+            const force = !!options.force;
+            const key = naiCacheKey(prompt);
+            const id = naiHashKey(key);
+
+            if (!force) {
+                const cached = naiImageCache.get(key);
+                if (cached) {
+                    if (cached.status === 'done') return Promise.resolve(cached.url);
+                    if (cached.status === 'pending') return cached.promise;
+                    // status === 'error' 时不提前返回，落到下方重新生成
+                }
             }
 
-            const run = _naiQueue.then(() => generateNaiImageRaw(prompt));
-            // 队列推进（吞掉异常，避免阻塞后续任务）
-            _naiQueue = run.then(() => { }, () => { });
-
             const entry = { status: 'pending', promise: null };
-            entry.promise = run.then(url => {
-                // 简易 LRU：超出上限时回收最早的 objectURL
-                if (naiImageCache.size > 60) {
-                    const oldestKey = naiImageCache.keys().next().value;
-                    const oldest = naiImageCache.get(oldestKey);
-                    if (oldest && oldest.url) URL.revokeObjectURL(oldest.url);
-                    naiImageCache.delete(oldestKey);
+            entry.promise = (async () => {
+                // 1) 本地持久化命中（刷新页面后无需重新生成）
+                if (!force) {
+                    try {
+                        const blob = await imgDbGetBlob(id);
+                        if (blob) {
+                            const url = URL.createObjectURL(blob);
+                            rememberNaiUrl(key, url);
+                            return url;
+                        }
+                    } catch (e) { /* 读取失败则继续走接口 */ }
                 }
-                naiImageCache.set(key, { status: 'done', url });
+                // 2) 调接口（串行队列）
+                const blob = await enqueueNai(() => generateNaiImageRaw(prompt));
+                // 3) 持久化（覆盖同 id 的旧图）
+                try {
+                    await imgDbSave(id, settings.naiModel || 'nai-diffusion-4-5-full', prompt, blob);
+                    imageLibraryVersion.value++;
+                } catch (e) {
+                    console.warn('[NovelAI] 图片本地保存失败:', e);
+                }
+                const url = URL.createObjectURL(blob);
+                rememberNaiUrl(key, url);
                 return url;
-            }, err => {
+            })().catch(err => {
                 naiImageCache.set(key, { status: 'error', error: err });
                 throw err;
             });
@@ -9433,9 +9585,40 @@ ${content}
             return entry.promise;
         };
 
+        // 重新生成某条回复中的所有图片（删除缓存与持久化，强制重出）
+        const regenerateNaiImagesForPrompts = async (prompts) => {
+            const promptSet = new Set((prompts || []).map(p => String(p)));
+            // 删除内存缓存 + 持久化
+            for (const prompt of promptSet) {
+                const key = naiCacheKey(prompt);
+                const id = naiHashKey(key);
+                const cached = naiImageCache.get(key);
+                if (cached && cached.url) URL.revokeObjectURL(cached.url);
+                naiImageCache.delete(key);
+                try { await imgDbDelete(id); } catch (e) { /* ignore */ }
+            }
+            imageLibraryVersion.value++;
+            // 重置 DOM 中匹配的占位元素并强制重生成
+            const imgs = document.querySelectorAll('img.nai-gen-image');
+            imgs.forEach(img => {
+                const p = img.getAttribute('data-nai-prompt') || '';
+                if (!promptSet.has(p)) return;
+                img.removeAttribute('data-nai-done');
+                img.style.display = 'none';
+                const wrapper = img.closest('.nai-gen-wrapper') || img.parentElement;
+                const loadingEl = wrapper ? wrapper.querySelector('.nai-gen-loading') : null;
+                if (loadingEl) {
+                    loadingEl.style.display = '';
+                    loadingEl.textContent = 'NovelAI 生成中…';
+                }
+                processNaiImagePlaceholders(wrapper, { force: true });
+            });
+        };
+
         // 扫描 DOM 中的 NAI 占位元素并异步填充真实图片
-        const processNaiImagePlaceholders = (root) => {
+        const processNaiImagePlaceholders = (root, options = {}) => {
             if (settings.imageGenProvider !== 'nai') return;
+            const force = !!options.force;
             const scope = (root && typeof root.querySelectorAll === 'function') ? root : document;
             const imgs = scope.querySelectorAll('img.nai-gen-image:not([data-nai-done])');
             imgs.forEach(img => {
@@ -9450,7 +9633,7 @@ ${content}
                 const setStatus = (st) => { if (wrapper) wrapper.setAttribute('data-nai-status', st); };
                 setStatus('loading');
                 if (loadingEl) loadingEl.textContent = 'NovelAI 生成中…';
-                generateNaiImage(prompt).then(url => {
+                generateNaiImage(prompt, { force }).then(url => {
                     img.src = url;
                     img.style.display = 'block';
                     if (loadingEl) loadingEl.style.display = 'none';
@@ -9536,7 +9719,162 @@ ${content}
             };
             reader.readAsDataURL(file);
         };
-        // ===================== NovelAI 引擎结束 =====================
+
+        // ---- 图片资源库（侧边栏） ----
+        const GALLERY_PAGE_SIZE = 30;
+        const galleryImages = ref([]);       // { id, model, prompt, createdAt, src }
+        const galleryTotal = ref(0);
+        const galleryStorage = ref({ usage: 0, quota: 0 });
+        const galleryLoading = ref(false);
+        const gallerySelectMode = ref(false);
+        const gallerySelectedIds = ref([]);
+        const galleryPreviewSrc = ref('');
+        const galleryHasMore = computed(() => galleryImages.value.length < galleryTotal.value);
+
+        const formatBytes = (bytes) => {
+            if (!bytes || bytes <= 0) return '0 B';
+            const k = 1024;
+            const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+            const i = Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
+            return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`;
+        };
+
+        const refreshGalleryStorage = async () => {
+            try {
+                galleryStorage.value = await imgStorageEstimate();
+                galleryTotal.value = await imgDbCount();
+            } catch (e) { /* ignore */ }
+        };
+
+        const revokeGalleryUrls = () => {
+            galleryImages.value.forEach(img => { if (img.src) URL.revokeObjectURL(img.src); });
+        };
+
+        const loadGalleryImages = async (reset = false) => {
+            if (galleryLoading.value) return;
+            galleryLoading.value = true;
+            try {
+                if (reset) {
+                    revokeGalleryUrls();
+                    galleryImages.value = [];
+                    gallerySelectedIds.value = [];
+                }
+                await refreshGalleryStorage();
+                const offset = galleryImages.value.length;
+                const batch = await imgDbLoad(offset, GALLERY_PAGE_SIZE);
+                galleryImages.value = galleryImages.value.concat(batch);
+            } catch (e) {
+                console.warn('[图库] 加载失败:', e);
+            } finally {
+                galleryLoading.value = false;
+            }
+        };
+
+        const loadMoreGalleryImages = () => loadGalleryImages(false);
+
+        const toggleGallerySelectMode = () => {
+            gallerySelectMode.value = !gallerySelectMode.value;
+            if (!gallerySelectMode.value) gallerySelectedIds.value = [];
+        };
+
+        const isGallerySelected = (id) => gallerySelectedIds.value.includes(id);
+
+        const toggleGallerySelect = (id) => {
+            if (gallerySelectedIds.value.includes(id)) {
+                gallerySelectedIds.value = gallerySelectedIds.value.filter(x => x !== id);
+            } else {
+                gallerySelectedIds.value = [...gallerySelectedIds.value, id];
+            }
+        };
+
+        const onGalleryImageClick = (img) => {
+            if (gallerySelectMode.value) {
+                toggleGallerySelect(img.id);
+            } else {
+                galleryPreviewSrc.value = img.src;
+            }
+        };
+
+        const selectAllGallery = () => {
+            gallerySelectedIds.value = galleryImages.value.map(img => img.id);
+        };
+        const clearGallerySelection = () => { gallerySelectedIds.value = []; };
+
+        const deleteSelectedGalleryImages = async () => {
+            const ids = [...gallerySelectedIds.value];
+            if (ids.length === 0) return;
+            for (const id of ids) {
+                try { await imgDbDelete(id); } catch (e) { /* ignore */ }
+            }
+            // 同步清理内存缓存中可能引用的 objectURL
+            galleryImages.value.forEach(img => {
+                if (ids.includes(img.id) && img.src) URL.revokeObjectURL(img.src);
+            });
+            galleryImages.value = galleryImages.value.filter(img => !ids.includes(img.id));
+            gallerySelectedIds.value = [];
+            gallerySelectMode.value = false;
+            imageLibraryVersion.value++;
+            await refreshGalleryStorage();
+            showToast(`已删除 ${ids.length} 张图片`, 'success');
+        };
+
+        const clearAllGalleryImages = async () => {
+            if (galleryTotal.value === 0) return;
+            const ok = await showVueConfirmModal('清空图片资源库', `确定要删除全部 ${galleryTotal.value} 张已保存的图片吗？此操作不可撤销。`);
+            if (!ok) return;
+            try {
+                await imgDbClear();
+                revokeGalleryUrls();
+                galleryImages.value = [];
+                gallerySelectedIds.value = [];
+                gallerySelectMode.value = false;
+                imageLibraryVersion.value++;
+                await refreshGalleryStorage();
+                showToast('图片资源库已清空', 'success');
+            } catch (e) {
+                showToast('清空失败', 'error');
+            }
+        };
+
+        // 提取一条回复中的所有生图提示词
+        const extractImagePrompts = (content) => {
+            const prompts = [];
+            if (!content) return prompts;
+            const re = /image###([\s\S]*?)###/g;
+            let m;
+            while ((m = re.exec(content)) !== null) {
+                const p = (m[1] || '').trim();
+                if (p) prompts.push(p);
+            }
+            return prompts;
+        };
+
+        // 该回复是否包含生图（用于显示“重新生成图片”按钮）
+        const messageHasGenImages = (msg) => {
+            if (!msg || settings.imageGenProvider !== 'nai') return false;
+            return /image###[\s\S]*?###/.test(msg.content || '');
+        };
+
+        // 重新生成某条回复中的所有图片
+        const regenerateMessageImages = async (index) => {
+            const msg = chatHistory.value[index];
+            if (!msg) return;
+            const prompts = extractImagePrompts(msg.content);
+            if (prompts.length === 0) {
+                showToast('本条回复没有可重新生成的图片', 'info');
+                return;
+            }
+            showToast(`正在重新生成 ${prompts.length} 张图片…`, 'info');
+            await regenerateNaiImagesForPrompts(prompts);
+        };
+
+        // 打开图库视图时加载；图库版本变化时若正在查看则刷新计数/容量
+        watch(currentView, (view) => {
+            if (view === 'gallery') loadGalleryImages(true);
+        });
+        watch(imageLibraryVersion, () => {
+            if (currentView.value === 'gallery') refreshGalleryStorage();
+        });
 
         const enforceSpecialRules = () => {
             const imageGenToken = settings.imageGenKey.trim();
@@ -11197,6 +11535,14 @@ image###生成的提示词###
             toggleAutoImageGen, setWorldInfoEnabled,
             showNaiRefPanel, naiRefPreviewSrc, setNaiRefMode, handleNaiRefUpload, // NovelAI 官方接口参考图
             currentStyleArtistTags,
+            // 图片资源库
+            galleryImages, galleryTotal, galleryStorage, galleryLoading, galleryHasMore,
+            gallerySelectMode, gallerySelectedIds, galleryPreviewSrc, formatBytes,
+            loadGalleryImages, loadMoreGalleryImages, refreshGalleryStorage,
+            toggleGallerySelectMode, isGallerySelected, toggleGallerySelect, onGalleryImageClick,
+            selectAllGallery, clearGallerySelection, deleteSelectedGalleryImages, clearAllGalleryImages,
+            // 重新生成图片
+            messageHasGenImages, regenerateMessageImages,
             showQuotaPanel, quotaValue, quotaLoading, quotaError, quotaAvailable, fetchQuota, // Quota exports
             // Memory System Exports
             memories, memorySettings, isExtractingMemory, isBatchExtracting, batchExtractProgress, memoryExtractStatus,
