@@ -553,6 +553,10 @@ createApp({
             fontFamilyVersion: 4,
             fontSize: window.innerWidth > 768 ? 16 : 14,
             imageGenKey: '',
+            imageGenProvider: 'sta1n', // 'sta1n' | 'nai'
+            naiApiUrl: 'https://image.novelai.net/ai/generate-image',
+            naiApiKey: '',
+            naiModel: 'nai-diffusion-4-5-full',
             imageStyle: 'vertical',
             customImageArtists: '',
             imageSize: '竖图',
@@ -785,6 +789,10 @@ createApp({
             { value: 'modern', label: '现代通用字体' },
             { value: 'serif', label: '衬线字体' },
             { value: 'system', label: '系统字体' }
+        ];
+        const imageGenProviderOptions = [
+            { value: 'sta1n', label: 'STA1N 接口（默认包装）' },
+            { value: 'nai', label: 'NovelAI 官方接口' }
         ];
         const imageStyleOptions = [
             { value: 'vertical', label: '韩漫小清新风' },
@@ -2219,6 +2227,21 @@ createApp({
                 if (!regex) return [];
             }
 
+            // NovelAI 官方接口模式：占位元素不含 artist=/size= 参数（生成时实时读取设置），
+            // 因此跳过 URL 参数改写，仅需保证占位模板与启用状态正确。
+            if (settings.imageGenProvider === 'nai') {
+                if (!String(regex.replacement || '').includes('nai-gen-image')) {
+                    enforceSpecialRules();
+                    regex = regexScripts.value.find(r => r.name === imageGenRegexName) || regex;
+                }
+                const naiMessages = [];
+                if (enableRegex && !regex.enabled) {
+                    regex.enabled = true;
+                    naiMessages.push(`${imageGenRegexName} 已启用`);
+                }
+                return naiMessages;
+            }
+
             const defaultArtists = '[[[artist:dishwasher1910]]], {{yd_(orange_maru)}}, [artist:ciloranko], [artist:sho_(sho_lwlw)], [ningen mame], year 2024,';
             const comicDoujinArtists = `(masterpiece:1.3), (best quality:1.2), (highres), (absurdres),
 (extremely detailed illustration:1.2), (anime style:1.1),
@@ -2324,6 +2347,22 @@ createApp({
 
         watch(() => settings.imageGenCount, () => {
             enforceSpecialRules();
+        });
+
+        // 切换生图接口 (STA1N / NovelAI 官方) 时，重建占位/正则并刷新渲染缓存
+        watch(() => settings.imageGenProvider, () => {
+            enforceSpecialRules();
+            if (typeof renderMarkdownCache !== 'undefined' && renderMarkdownCache.clear) renderMarkdownCache.clear();
+            if (isAutoImageGenEnabled.value) updateImageGenRegexState({ enableRegex: true });
+            if (settings.imageGenProvider === 'nai') setupNaiImageObserver();
+        });
+
+        // NovelAI 接口地址 / 密钥 / 模型变更：仅需持久化（saveData 由设置深度监听处理）
+        watch(() => [settings.naiApiUrl, settings.naiApiKey, settings.naiModel], () => {
+            // 清理失败缓存，便于用户修正配置后自动重试新生成的占位
+            naiImageCache.forEach((v, k) => {
+                if (v && v.status === 'error') naiImageCache.delete(k);
+            });
         });
 
         const isDesktopSidebarViewport = () => window.matchMedia('(min-width: 768px)').matches;
@@ -9047,6 +9086,404 @@ ${content}
             });
         };
 
+        // ===================== NovelAI 官方接口生图引擎 =====================
+        // 迁移自后端 Go 实现 (novelaiImage.go)，改为浏览器端直连。
+        // image.novelai.net 返回 Access-Control-Allow-Origin: *，因此可跨域直接 POST。
+        const NAI_DEFAULT_API_URL = 'https://image.novelai.net/ai/generate-image';
+        const NAI_NEGATIVE_PROMPT = 'lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, dithering, halftone, screentone, multiple views, logo, too many watermarks, negative space, blank page';
+        const showNaiRefPanel = ref(false);
+
+        // key -> { status: 'pending'|'done'|'error', promise?, url?, error? }
+        const naiImageCache = new Map();
+        // 串行队列：NovelAI 对并发较敏感，等价于 Go 中 channel 信号量 (容量 1)
+        let _naiQueue = Promise.resolve();
+
+        const naiSecureSeed = () => {
+            const minRange = 1000000000;
+            const maxRange = 9999999999;
+            const rangeSize = maxRange - minRange + 1;
+            const buf = new Uint32Array(2);
+            crypto.getRandomValues(buf);
+            // 组合成不超过 2^53 的整数，保证取模精确
+            const big = buf[0] * 4294967296 + buf[1];
+            return minRange + (big % rangeSize);
+        };
+
+        const naiSecureRandomString = (length) => {
+            const charset = 'abcdefghijklmnopqrstuvwxyz0123456789';
+            const buf = new Uint8Array(length);
+            crypto.getRandomValues(buf);
+            let out = '';
+            for (let i = 0; i < length; i++) out += charset[buf[i] % charset.length];
+            return out;
+        };
+
+        // 将现有的「生图比例」选项映射为 NovelAI 的宽高
+        const naiDimensions = (size) => {
+            const s = String(size || '');
+            const large = s.includes('2K') || s.includes('4K');
+            if (s.includes('横')) return large ? { width: 1536, height: 1024 } : { width: 1216, height: 832 };
+            if (s.includes('方')) return large ? { width: 1472, height: 1472 } : { width: 1024, height: 1024 };
+            // 默认竖图
+            return large ? { width: 1024, height: 1536 } : { width: 832, height: 1216 };
+        };
+
+        // 当前生图风格对应的画师/质量 Tag（与 STA1N 模式保持一致的视觉风格）
+        const getImageArtistTags = () => {
+            const defaultArtists = '[[[artist:dishwasher1910]]], {{yd_(orange_maru)}}, [artist:ciloranko], [artist:sho_(sho_lwlw)], [ningen mame], year 2024,';
+            const comicDoujinArtists = `(masterpiece:1.3), (best quality:1.2), (highres), (absurdres),
+(extremely detailed illustration:1.2), (anime style:1.1),
+
+(artist:feipin zhanshi:1.0), (artist:nlebo-hentai:0.9), (artist:sos adult:0.85),
+(artist:hews:0.4),
+
+(detailed skin texture:1.15), (glossy skin:1.1),
+(thick lineart:1.1), (high contrast:1.15),
+(vivid colors:1.1), (detailed shading:1.15),
+(warm color palette:1.05),
+(cute face:1.1), (detailed eyes:1.15), (detailed face:1.1),`;
+            const r18Artists = "0.9::misaka_12003-gou ::, dino_(dinoartforame), wanke, liduke, year 2025, realistic, 4k, -2::green ::, textless version, The image is highly intricate finished drawn. Only the character's face is in anime style, but their body is in realistic style. 1.35::A highly finished photo-style artwork that has lively color, graphic texture, realistic skin surface, and lifelike flesh with little obliques::. 1.63::photorealistic::, 1.63::photo(medium)::, \\n20::best quality, absurdres, very aesthetic, detailed, masterpiece::,, very aesthetic, masterpiece, no text,";
+            const lolita25dArtists = "0.9::misaka_12003-gou & dino, rurudo,  mignon,wanke & liduk::, year 2025, realistic, 4k, -2::green ::, textless version, The image is highly intricate finished drawn. Only the character's face is in anime style, but their body is in realistic style. 1.35::A highly finished photo-style artwork that has lively color, graphic texture, realistic skin surface, and lifelike flesh with little obliques::. 1.63::photorealistic::, 1.63::photo(medium)::, \\n20::best quality, absurdres, very aesthetic, detailed, masterpiece::,, very aesthetic, masterpiece, no text,";
+            const animeArtists = '1.4::asanagi::,{{{{{artist:asanagi}}}}},1.2::xiaoluo_xl::,1.3::Artist: misaka_12003-gou::,1.2::Artist:shexyo::,0.7::Artist:b.sa_(bbbs)::,1::Artist:qiandaiyiyu::,1.05::artist:natedecock::,1.05::artist:kunaboto::,0.75::artist:kandata_nijou::,1.05::artist:zer0.zer0 ::,1.05::artist:jasony::,0.75::misaka_12003-gou ::, dino_(dinoartforame), wanke, liduke, year 2025, realistic, 4k, -2::green ::, {textless version, The image is highly intricate finished drawn,write realistically,true to life}, 1.35::A highly finished photo-style artwork that has lively color, graphic texture, realistic skin surface, and lifelike flesh with little obliques::, 1.63::photorealistic::,3::age slider::,1.63::photo(medium)::, 2::best quality, absurdres, very aesthetic, detailed, masterpiece::,-4::Muscle definition, abs::';
+            const galgameArtists = 'artist:ningen_mame,, noyu_(noyu23386566),, toosaka asagi,, location,\\n20::best quality, absurdres, very aesthetic, detailed, masterpiece::,:,, very aesthetic, masterpiece, no text,';
+            switch (settings.imageStyle) {
+                case 'comicDoujin': return comicDoujinArtists;
+                case 'r18': return r18Artists;
+                case 'lolita25d': return lolita25dArtists;
+                case 'anime': return animeArtists;
+                case 'galgame': return galgameArtists;
+                case 'custom': return settings.customImageArtists || '';
+                default: return defaultArtists;
+            }
+        };
+
+        // 当前风格的内置提示词（供设置页展示/复制；非自定义风格下展示用，修改不生效）
+        const currentStyleArtistTags = computed(() => getImageArtistTags());
+
+        // 角色参考图（director reference），返回去掉 data: 前缀的纯 base64
+        const getNaiReferenceBase64 = () => {
+            const char = currentCharacter.value;
+            if (!char) return '';
+            const mode = char.naiRefMode || 'none';
+            let dataUrl = '';
+            if (mode === 'avatar') dataUrl = char.avatar || '';
+            else if (mode === 'custom') dataUrl = char.naiRefImage || '';
+            if (!dataUrl || typeof dataUrl !== 'string') return '';
+            const idx = dataUrl.indexOf('base64,');
+            return idx !== -1 ? dataUrl.substring(idx + 7) : '';
+        };
+
+        const getNaiReferenceKey = () => {
+            const char = currentCharacter.value;
+            if (!char) return 'none';
+            const mode = char.naiRefMode || 'none';
+            const uuid = char.uuid || '';
+            if (mode === 'avatar') return 'avatar:' + uuid + ':' + (char.avatar ? char.avatar.length : 0);
+            if (mode === 'custom') return 'custom:' + uuid + ':' + (char.naiRefImage ? char.naiRefImage.length : 0);
+            return 'none';
+        };
+
+        // 使用浏览器原生 DecompressionStream 解压 deflate-raw 数据
+        const naiInflateRaw = async (bytes) => {
+            if (typeof DecompressionStream === 'undefined') {
+                throw new Error('当前浏览器不支持解压，请使用较新的 Chrome / Edge / Firefox');
+            }
+            const ds = new DecompressionStream('deflate-raw');
+            const decompressed = new Response(new Blob([bytes]).stream().pipeThrough(ds));
+            const buf = await decompressed.arrayBuffer();
+            return new Uint8Array(buf);
+        };
+
+        // 从 NovelAI 返回的 zip 中取出 PNG，返回 objectURL
+        const extractPngObjectUrlFromZip = async (arrayBuffer) => {
+            const data = new Uint8Array(arrayBuffer);
+            const dv = new DataView(arrayBuffer);
+            const len = data.length;
+            // 定位 EOCD (End Of Central Directory)
+            let eocd = -1;
+            for (let i = len - 22; i >= 0; i--) {
+                if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+            }
+            if (eocd === -1) throw new Error('无效的 ZIP 响应');
+            const cdOffset = dv.getUint32(eocd + 16, true);
+            const cdCount = dv.getUint16(eocd + 10, true);
+            const decoder = new TextDecoder();
+            let p = cdOffset;
+            for (let n = 0; n < cdCount && p + 46 <= len; n++) {
+                if (dv.getUint32(p, true) !== 0x02014b50) break;
+                const method = dv.getUint16(p + 10, true);
+                const compSize = dv.getUint32(p + 20, true);
+                const nameLen = dv.getUint16(p + 28, true);
+                const extraLen = dv.getUint16(p + 30, true);
+                const commentLen = dv.getUint16(p + 32, true);
+                const localOffset = dv.getUint32(p + 42, true);
+                const name = decoder.decode(data.subarray(p + 46, p + 46 + nameLen));
+                p += 46 + nameLen + extraLen + commentLen;
+                if (!name.toLowerCase().endsWith('.png')) continue;
+                // 读取本地文件头以定位真实数据起点
+                const lhNameLen = dv.getUint16(localOffset + 26, true);
+                const lhExtraLen = dv.getUint16(localOffset + 28, true);
+                const dataStart = localOffset + 30 + lhNameLen + lhExtraLen;
+                const comp = data.subarray(dataStart, dataStart + compSize);
+                let raw;
+                if (method === 0) raw = comp;
+                else if (method === 8) raw = await naiInflateRaw(comp);
+                else throw new Error('不支持的压缩方式: ' + method);
+                return URL.createObjectURL(new Blob([raw], { type: 'image/png' }));
+            }
+            throw new Error('响应中未找到 PNG 图片');
+        };
+
+        const buildNaiPayload = (prompt) => {
+            const { width, height } = naiDimensions(settings.imageSize);
+            const artist = getImageArtistTags();
+            const positive = [artist, prompt].filter(s => s && String(s).trim()).join(', ') + ', very aesthetic, masterpiece, no text';
+            const refBase64 = getNaiReferenceBase64();
+
+            const parameters = {
+                params_version: 3,
+                width,
+                height,
+                scale: 5,
+                sampler: 'k_euler_ancestral',
+                steps: 28,
+                seed: naiSecureSeed(),
+                n_samples: 1,
+                ucPreset: 0,
+                qualityToggle: true,
+                autoSmea: false,
+                dynamic_thresholding: false,
+                controlnet_strength: 1,
+                legacy: false,
+                add_original_image: true,
+                cfg_rescale: 0,
+                noise_schedule: 'karras',
+                legacy_v3_extend: false,
+                skip_cfg_above_sigma: null,
+                use_coords: false,
+                legacy_uc: false,
+                normalize_reference_strength_multiple: true,
+                inpaintImg2ImgStrength: 1,
+                characterPrompts: [],
+                v4_prompt: {
+                    caption: { base_caption: positive, char_captions: [] },
+                    use_coords: false,
+                    use_order: true
+                },
+                v4_negative_prompt: {
+                    caption: { base_caption: NAI_NEGATIVE_PROMPT, char_captions: [] },
+                    legacy_uc: false
+                },
+                negative_prompt: NAI_NEGATIVE_PROMPT,
+                deliberate_euler_ancestral_bug: false,
+                prefer_brownian: true,
+                image_format: 'png'
+            };
+
+            if (refBase64) {
+                parameters.director_reference_descriptions = [{
+                    caption: { base_caption: 'character&style', char_captions: [] },
+                    legacy_uc: false
+                }];
+                parameters.director_reference_information_extracted = [1];
+                parameters.director_reference_strength_values = [1];
+                parameters.director_reference_secondary_strength_values = [0];
+                parameters.director_reference_images_cached = [{
+                    cache_secret_key: naiSecureRandomString(64),
+                    data: refBase64
+                }];
+            }
+
+            return {
+                input: positive,
+                model: settings.naiModel || 'nai-diffusion-4-5-full',
+                action: 'generate',
+                parameters,
+                use_new_shared_trial: true
+            };
+        };
+
+        const generateNaiImageRaw = async (prompt) => {
+            const apiUrl = (settings.naiApiUrl || NAI_DEFAULT_API_URL).trim();
+            const apiKey = (settings.naiApiKey || '').trim();
+            if (!apiUrl) throw new Error('未配置 NovelAI 接口地址');
+            if (!apiKey) throw new Error('未配置 NovelAI API Key');
+
+            const payload = buildNaiPayload(prompt);
+            const response = await fetch(apiUrl, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': 'Bearer ' + apiKey
+                },
+                body: JSON.stringify(payload)
+            });
+
+            if (!response.ok) {
+                let detail = 'HTTP ' + response.status;
+                try {
+                    const text = await response.text();
+                    try {
+                        const json = JSON.parse(text);
+                        detail = json.message || json.statusText || detail;
+                    } catch (e) {
+                        if (text) detail = text.slice(0, 200);
+                    }
+                } catch (e) { /* ignore */ }
+                throw new Error('NovelAI 接口错误: ' + detail);
+            }
+
+            const buf = await response.arrayBuffer();
+            if (!buf || buf.byteLength === 0) throw new Error('NovelAI 返回了空响应');
+            return await extractPngObjectUrlFromZip(buf);
+        };
+
+        // 带缓存 + 串行队列的生成入口
+        const generateNaiImage = (prompt) => {
+            const key = JSON.stringify({
+                p: prompt,
+                style: settings.imageStyle,
+                custom: settings.customImageArtists,
+                size: settings.imageSize,
+                model: settings.naiModel,
+                url: settings.naiApiUrl,
+                ref: getNaiReferenceKey()
+            });
+            const cached = naiImageCache.get(key);
+            if (cached) {
+                if (cached.status === 'done') return Promise.resolve(cached.url);
+                if (cached.status === 'pending') return cached.promise;
+                // status === 'error' 时不提前返回，落到下方重新生成
+            }
+
+            const run = _naiQueue.then(() => generateNaiImageRaw(prompt));
+            // 队列推进（吞掉异常，避免阻塞后续任务）
+            _naiQueue = run.then(() => { }, () => { });
+
+            const entry = { status: 'pending', promise: null };
+            entry.promise = run.then(url => {
+                // 简易 LRU：超出上限时回收最早的 objectURL
+                if (naiImageCache.size > 60) {
+                    const oldestKey = naiImageCache.keys().next().value;
+                    const oldest = naiImageCache.get(oldestKey);
+                    if (oldest && oldest.url) URL.revokeObjectURL(oldest.url);
+                    naiImageCache.delete(oldestKey);
+                }
+                naiImageCache.set(key, { status: 'done', url });
+                return url;
+            }, err => {
+                naiImageCache.set(key, { status: 'error', error: err });
+                throw err;
+            });
+            naiImageCache.set(key, entry);
+            return entry.promise;
+        };
+
+        // 扫描 DOM 中的 NAI 占位元素并异步填充真实图片
+        const processNaiImagePlaceholders = (root) => {
+            if (settings.imageGenProvider !== 'nai') return;
+            const scope = (root && typeof root.querySelectorAll === 'function') ? root : document;
+            const imgs = scope.querySelectorAll('img.nai-gen-image:not([data-nai-done])');
+            imgs.forEach(img => {
+                img.setAttribute('data-nai-done', '1');
+                const prompt = img.getAttribute('data-nai-prompt') || '';
+                const wrapper = img.closest('.nai-gen-wrapper') || img.parentElement;
+                const loadingEl = wrapper ? wrapper.querySelector('.nai-gen-loading') : null;
+                if (!prompt.trim()) {
+                    if (loadingEl) loadingEl.textContent = '提示词为空';
+                    return;
+                }
+                const setStatus = (st) => { if (wrapper) wrapper.setAttribute('data-nai-status', st); };
+                setStatus('loading');
+                if (loadingEl) loadingEl.textContent = 'NovelAI 生成中…';
+                generateNaiImage(prompt).then(url => {
+                    img.src = url;
+                    img.style.display = 'block';
+                    if (loadingEl) loadingEl.style.display = 'none';
+                    setStatus('done');
+                }).catch(err => {
+                    setStatus('error');
+                    if (loadingEl) loadingEl.textContent = '生成失败，点击重试：' + (err && err.message ? err.message : err);
+                    if (wrapper && !wrapper._naiRetryBound) {
+                        wrapper._naiRetryBound = true;
+                        wrapper.style.cursor = 'pointer';
+                        wrapper.title = '点击重试生成';
+                        wrapper.addEventListener('click', () => {
+                            img.removeAttribute('data-nai-done');
+                            if (loadingEl) {
+                                loadingEl.style.display = '';
+                                loadingEl.textContent = 'NovelAI 生成中…';
+                            }
+                            processNaiImagePlaceholders(wrapper);
+                        });
+                    }
+                });
+            });
+        };
+
+        let _naiObserver = null;
+        const setupNaiImageObserver = () => {
+            if (_naiObserver) return;
+            let scheduled = false;
+            _naiObserver = new MutationObserver(() => {
+                if (scheduled) return;
+                scheduled = true;
+                requestAnimationFrame(() => {
+                    scheduled = false;
+                    processNaiImagePlaceholders(document);
+                });
+            });
+            _naiObserver.observe(document.body, { childList: true, subtree: true });
+            processNaiImagePlaceholders(document);
+        };
+
+        // 角色参考图（聊天页设置）
+        const naiRefPreviewSrc = computed(() => {
+            const c = currentCharacter.value;
+            if (!c) return '';
+            const mode = c.naiRefMode || 'none';
+            if (mode === 'avatar') return c.avatar || '';
+            if (mode === 'custom') return c.naiRefImage || '';
+            return '';
+        });
+        const setNaiRefMode = (mode) => {
+            const c = currentCharacter.value;
+            if (!c) return;
+            if (mode === 'avatar' && !c.avatar) {
+                showToast('当前角色没有可用头像', 'warning');
+                return;
+            }
+            if (mode === 'custom' && !c.naiRefImage) {
+                showToast('请先上传参考图', 'warning');
+                return;
+            }
+            c.naiRefMode = (mode === 'avatar' || mode === 'custom') ? mode : 'none';
+            saveData();
+        };
+        const handleNaiRefUpload = (event) => {
+            const file = event.target.files && event.target.files[0];
+            event.target.value = '';
+            if (!file) return;
+            const c = currentCharacter.value;
+            if (!c) {
+                showToast('请先选择角色卡', 'warning');
+                return;
+            }
+            const reader = new FileReader();
+            reader.onload = async (e) => {
+                try {
+                    c.naiRefImage = await compressImage(e.target.result, 512, 0.9);
+                } catch (err) {
+                    c.naiRefImage = e.target.result;
+                }
+                c.naiRefMode = 'custom';
+                saveData();
+                showToast('参考图已设置', 'success');
+            };
+            reader.readAsDataURL(file);
+        };
+        // ===================== NovelAI 引擎结束 =====================
+
         const enforceSpecialRules = () => {
             const imageGenToken = settings.imageGenKey.trim();
             const baseUrl = IMAGE_GEN_BASE_URL;
@@ -9086,6 +9523,11 @@ ${content}
             }
 
             const encodedTargetArtists = encodeURIComponent(targetArtists);
+
+            // NovelAI 官方接口占位元素：渲染后由 processNaiImagePlaceholders 异步 POST 生成。
+            // 不使用 data: URI 作为占位 src（会被 DOMPurify 过滤），真实图片由 JS 直接写入 img.src。
+            const naiReplacement = '<div class="nai-gen-wrapper" data-nai-status="pending" style="width: auto; max-width: 100%; min-width: 220px; min-height: 160px; box-sizing: border-box; padding: 2px; border: 1px solid rgba(255,255,255,0.58); background: linear-gradient(135deg,#eef2f7,#f8fafc); position: relative; border-radius: 12px; overflow: hidden; display: inline-flex; justify-content: center; align-items: center; box-shadow: 0 4px 14px rgba(148,163,184,0.06);"><span class="nai-gen-loading" style="color:#94a3b8; font-size:13px; padding:24px 16px; text-align:center; line-height:1.5;">NovelAI 生成中…</span><img class="nai-gen-image" data-nai-prompt="$1" alt="NovelAI 图片" style="max-width: 100%; height: auto; width: auto; display: none; object-fit: contain; border-radius: 9px; transition: transform 0.3s ease;"></div>';
+
             const imageGenRegexContent = {
                 name: imageGenRegexName,
                 regex: '/image###([\\s\\S]*?)###/g',
@@ -9096,6 +9538,11 @@ ${content}
                 scope: 'global',
                 enabled: false // Default closed
             };
+
+            // NovelAI 官方接口模式下改用占位元素（POST + 解压 zip 取 PNG）
+            if (settings.imageGenProvider === 'nai') {
+                imageGenRegexContent.replacement = naiReplacement;
+            }
 
             // 查找当前是否已存在新命名的正则
             const newRegexIndex = regexScripts.value.findIndex(r => r.name === imageGenRegexName);
@@ -9940,6 +10387,14 @@ image###生成的提示词###
 
             await loadData();
             fetchQuota(); // Fetch quota after saved settings are loaded
+            setupNaiImageObserver(); // 监听消息渲染，异步填充 NovelAI 官方接口图片
+            // 若已保存的生图正则与当前接口不匹配（例如保存为 STA1N 而当前选择 NovelAI），重建占位模板
+            if (settings.imageGenProvider === 'nai') {
+                const existingImgRegex = regexScripts.value.find(r => r.name === 'NAI画图正则');
+                if (!existingImgRegex || !String(existingImgRegex.replacement || '').includes('nai-gen-image')) {
+                    enforceSpecialRules();
+                }
+            }
 
             checkUpdate(); // Check for updates — 必须在 loadData 之后，否则 localStorage 代理中的 update_id 还未从服务端加载
 
@@ -10674,7 +11129,7 @@ image###生成的提示词###
             showUpdateModal, updateCountdown, latestUpdate, closeUpdateModal, isUpdateScrolledToBottom, checkUpdateScroll, // Update Modal
             showConfirmModal, confirmMessage, modelMode, showNoMemoryNeededModal, // Export for template
             isGenerating, isRemoteGenerating, remoteEstimatedTime, isReceiving, isThinking, hasActiveToolInlineWork, activeToolInlineStatusText, isConversationBusy, activeToolContinuationMessageId, activeToolContinuationToolCallId, activeToolContinuationHasResponse, activeNativeReasoning, userInput, modelSearchQuery, activeModelTag, modelTags, characterSearchQuery, availableModels, filteredModels, filteredCharacters,
-            user, settings, apiProviderOptions, selectedApiProvider, isCustomApiProvider, customApiProviderOption, customApiProviderOptions, showApiProviderSelector, selectApiProvider, characters, currentCharacter, currentCharacterIndex, chatHistory, displayedChatMessages, handleChatScroll, presets, presetRoleOptions, fontFamilyOptions, imageStyleOptions, imageSizeOptions, imageGenCountOptions, scopeOptions, uiTemplatePlacementOptions, worldInfoPositionOptions, getPresetRoleLabel, getPresetRoleDisplayLabel, getPresetRoleBadgeClass, regexScripts, worldInfo,
+            user, settings, apiProviderOptions, selectedApiProvider, isCustomApiProvider, customApiProviderOption, customApiProviderOptions, showApiProviderSelector, selectApiProvider, characters, currentCharacter, currentCharacterIndex, chatHistory, displayedChatMessages, handleChatScroll, presets, presetRoleOptions, fontFamilyOptions, imageStyleOptions, imageSizeOptions, imageGenCountOptions, imageGenProviderOptions, scopeOptions, uiTemplatePlacementOptions, worldInfoPositionOptions, getPresetRoleLabel, getPresetRoleDisplayLabel, getPresetRoleBadgeClass, regexScripts, worldInfo,
             activeTools, activeToolAggressivenessOptions: ACTIVE_TOOL_AGGRESSIVENESS_OPTIONS, getActiveToolAggressivenessLabel, editingActiveTool, normalizeActiveTools, isWebActiveTool, isWorldInfoActiveTool, getWorldInfoAccessMode, getActiveToolDisplayDescription, canConfigureActiveToolResultCount, getActiveToolResultCountMin, getActiveToolResultCountMax,
             getToolCallModeText, hasThinkingOrTools, isMessageThinkingOrRunning, isThinkingSummaryOpen, toggleThinkingSummary, markThinkingSummaryDetailOpened, getTimelineSteps,
             activeRegexCount, activeWorldInfoCount, activeUiTemplateCount, chatRoundStats, totalContextLength,
@@ -10686,6 +11141,8 @@ image###生成的提示词###
             isAutoImageGenEnabled,
             apiStatus, apiLatency, imageGenStatus, imageGenLatency, checkAllStatuses, // Status Exports
             toggleAutoImageGen, setWorldInfoEnabled,
+            showNaiRefPanel, naiRefPreviewSrc, setNaiRefMode, handleNaiRefUpload, // NovelAI 官方接口参考图
+            currentStyleArtistTags,
             showQuotaPanel, quotaValue, quotaLoading, quotaError, quotaAvailable, fetchQuota, // Quota exports
             // Memory System Exports
             memories, memorySettings, isExtractingMemory, isBatchExtracting, batchExtractProgress, memoryExtractStatus,
