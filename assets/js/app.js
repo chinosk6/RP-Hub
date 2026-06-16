@@ -2333,13 +2333,34 @@ createApp({
 
         // 自动补图：出图校验发现数量不足时，发起一次轻量独立请求，仅补齐缺失的 image### 标签
         // （补图指令不写历史；补出的标签作为真实图片追加进该条消息并持久化）
+        // 从模型返回里尽量提取/兜底拼出 image### 标签（兼容模型只吐裸 tag、带编号/反引号等情况）
+        const coerceImageTagsFromText = (raw, limit) => {
+            const normalized = normalizeImageGenTags(String(raw || ''));
+            let tags = normalized.match(/image###[\s\S]*?###/gi) || [];
+            if (tags.length === 0) {
+                // 回退：逐行清洗，把裸 tag 行包成 image###...###
+                tags = String(raw || '')
+                    .replace(/```+/g, '')
+                    .split('\n')
+                    .map(line => line.replace(/^[\s>*•·\-\d.、)）:：]+/, '').trim())
+                    .map(line => line
+                        .replace(/^image\s*[:：]?\s*/i, '')
+                        .replace(/^#{2,}\s*/, '')
+                        .replace(/\s*#{2,}$/, '')
+                        .trim())
+                    .filter(line => line && /[a-zA-Z]/.test(line))
+                    .map(line => `image###${line}###`);
+            }
+            return tags.slice(0, limit);
+        };
+
         let _autoFillImagesInFlight = false;
         const autoFillMissingImages = async (assistantMessage, missingCount) => {
             if (_autoFillImagesInFlight) return;
             if (!assistantMessage || missingCount < 1) return;
-            if (!settings.apiUrl || !settings.apiKey) return;
+            if (!settings.apiUrl || !settings.apiKey) { showToast('自动补图失败：未配置 API', 'warning'); return; }
             const model = (settings.model || '').trim();
-            if (!model) return;
+            if (!model) { showToast('自动补图失败：未选择模型', 'warning'); return; }
 
             // 给模型纯净剧情文本：去掉 COT 与已有 image### 标签，避免重复/串味
             const baseContent = parseCot(assistantMessage.content || '').main || (assistantMessage.content || '');
@@ -2379,12 +2400,20 @@ createApp({
                         ]
                     })
                 });
-                if (!response.ok) return;
+                if (!response.ok) {
+                    let detail = `HTTP ${response.status}`;
+                    try { const t = await response.text(); if (t) detail += `：${t.slice(0, 120)}`; } catch (_) { }
+                    showToast(`自动补图失败（${detail}）`, 'error');
+                    return;
+                }
                 const data = await response.json();
-                const raw = data?.choices?.[0]?.message?.content || '';
-                const normalized = normalizeImageGenTags(raw);
-                const tags = (normalized.match(/image###[\s\S]*?###/gi) || []).slice(0, missingCount);
-                if (tags.length === 0) return;
+                const msg = data?.choices?.[0]?.message || {};
+                const raw = msg.content || msg.reasoning_content || msg.reasoning || '';
+                const tags = coerceImageTagsFromText(raw, missingCount);
+                if (tags.length === 0) {
+                    showToast('自动补图失败：模型未返回有效标签', 'warning');
+                    return;
+                }
 
                 const cur = assistantMessage.content || '';
                 const sep = cur && !cur.endsWith('\n') ? '\n\n' : '';
@@ -2395,6 +2424,7 @@ createApp({
                 showToast(`已自动补充 ${tags.length} 张图片`, 'success');
             } catch (e) {
                 console.warn('[AutoFillImages] 自动补图失败:', e);
+                showToast(`自动补图出错：${e?.message || e}`, 'error');
             } finally {
                 _autoFillImagesInFlight = false;
             }
