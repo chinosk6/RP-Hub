@@ -561,6 +561,12 @@ createApp({
             customImageArtists: '',
             imageSize: '竖图',
             imageGenCount: 2,
+            imageGenAggressiveness: 'active', // 'conservative' | 'active' | 'force'
+            imageGenIntentDetect: true,
+            imageGenValidate: true,
+            imageGenAutoFill: true,          // 校验发现张数不足时自动补图
+            forceImageGen: false,            // 聊天页强制生图常驻开关
+            forceImageGenCount: 0,           // 0 = 跟随全局 imageGenCount
             qualityModel: DEFAULT_API_CONFIG.qualityModel,
             balancedModel: DEFAULT_API_CONFIG.balancedModel,
             fastModel: DEFAULT_API_CONFIG.fastModel
@@ -793,6 +799,11 @@ createApp({
         const imageGenProviderOptions = [
             { value: 'sta1n', label: 'STA1N 接口（默认包装）' },
             { value: 'nai', label: 'NovelAI 官方接口' }
+        ];
+        const imageGenAggressivenessOptions = [
+            { value: 'conservative', label: '保守（仅在你明显要求时）' },
+            { value: 'active', label: '积极（默认，常给图）' },
+            { value: 'force', label: '强制（每轮必出图）' }
         ];
         const imageStyleOptions = [
             { value: 'vertical', label: '韩漫小清新风' },
@@ -2208,6 +2219,187 @@ createApp({
             setAutoImageGenEnabled(!isAutoImageGenEnabled.value);
         };
 
+        // ===================== 强制生图 / 提醒前移 / 积极度 / 意图检测 =====================
+        const clampImageGenCount = (n) => {
+            const v = Math.round(Number(n) || 0);
+            if (v < 1) return 1;
+            if (v > 8) return 8;
+            return v;
+        };
+
+        // 当轮有效张数：强制开启且设置了独立张数时用独立值，否则取全局
+        const getEffectiveImageGenCount = () => {
+            if (settings.forceImageGen && Number(settings.forceImageGenCount) > 0) {
+                return clampImageGenCount(settings.forceImageGenCount);
+            }
+            return clampImageGenCount(settings.imageGenCount);
+        };
+
+        const effectiveImageGenCount = computed(() => getEffectiveImageGenCount());
+
+        // 意图检测：用户本轮是否“明显想要图片”
+        const IMAGE_GEN_INTENT_RE = /(画一?张|画一?幅|画个|画图|来一?张|来一?幅|生成一?张|生成图|配一?张|配图|插一?张|插图|发一?张|拍一?张|拍个|截图|给我看|想看看|我要看|看看(她|他|它|你|妳)|长什么样|什么样子|draw|drawing|picture|photo|sketch|illustration)/i;
+        const detectImageGenIntent = (text) => {
+            if (!settings.imageGenIntentDetect) return false;
+            const s = String(text || '');
+            if (!s) return false;
+            return IMAGE_GEN_INTENT_RE.test(s);
+        };
+
+        // 强制生图常驻开关：开启后每轮都强制，直到手动关闭
+        const toggleForceImageGen = () => {
+            settings.forceImageGen = !settings.forceImageGen;
+            if (typeof renderMarkdownCache !== 'undefined' && renderMarkdownCache.clear) renderMarkdownCache.clear();
+            if (settings.forceImageGen) {
+                // 渲染管线就绪：缺少 NAI画图正则时 image### 不会被渲染成图片
+                updateImageGenRegexState({ enableRegex: true });
+                showToast(`强制生图已开启：每轮必出 ${getEffectiveImageGenCount()} 张，直到手动关闭`, 'success');
+            } else {
+                showToast('强制生图已关闭', 'info');
+            }
+        };
+
+        // 本轮“强期望”的张数（用于出图校验）；null 表示本轮不做强校验
+        let _pendingImageGenExpectation = null;
+
+        const IMAGE_GEN_TAG_FORMAT = 'image###英文danbooru风格tag，逗号分隔###';
+
+        // 生成“当轮”生图提醒文本（提醒前移：贴近用户输入，仅注入当轮 API 上下文，不写历史）
+        const buildImageGenTurnReminder = (latestUserText) => {
+            const force = !!settings.forceImageGen;
+            const autoOn = isAutoImageGenEnabled.value;
+            if (!force && !autoOn) { _pendingImageGenExpectation = null; return ''; }
+
+            const aggressiveness = settings.imageGenAggressiveness || 'active';
+            const intent = detectImageGenIntent(latestUserText);
+            const n = getEffectiveImageGenCount();
+
+            let inject = false;
+            let strong = false;
+            if (force) { inject = true; strong = true; }
+            else if (aggressiveness === 'force') { inject = true; strong = true; }
+            else if (aggressiveness === 'active') { inject = true; strong = intent; }
+            else { inject = intent; strong = intent; } // conservative：仅在检测到意图时介入
+
+            if (!inject) { _pendingImageGenExpectation = null; return ''; }
+
+            _pendingImageGenExpectation = strong ? n : null;
+
+            if (strong) {
+                return `[生图要求] 本轮回复必须在合适位置自然穿插 ${n} 张图片：每张严格使用 ${IMAGE_GEN_TAG_FORMAT} 的格式（仅小写 image，使用 ### 包裹，tag 用英文逗号分隔），禁止用代码块/反引号/<image> 标签等任何其它写法，禁止中文 tag；图片须贴合当前剧情与画面。缺图或格式错误视为本轮未完成。`;
+            }
+            return `[生图提示] 如合适，请在本轮回复中自然穿插约 ${n} 张图片，格式为 ${IMAGE_GEN_TAG_FORMAT}（仅小写 image，### 包裹，英文逗号分隔 tag）。`;
+        };
+
+        // 把当轮生图提醒追加到“最近一条真实用户消息”（与工具提醒同理，仅当轮 API 上下文）
+        const appendImageGenReminderToLatestUserMessage = (msgArray) => {
+            const latestUserMessage = [...msgArray].reverse().find(message => {
+                const content = String(message?.content || '');
+                return message?.role === 'user'
+                    && content.trim()
+                    && !isRoleMemoryContextContent(content)
+                    && !content.includes('<active_tool_results>');
+            });
+            const reminder = buildImageGenTurnReminder(latestUserMessage ? latestUserMessage.content : '');
+            if (!reminder) return msgArray;
+            if (!latestUserMessage) {
+                msgArray.push({ role: 'user', content: reminder });
+                return msgArray;
+            }
+            const currentContent = String(latestUserMessage.content || '').trimEnd();
+            if (!currentContent.includes(reminder)) {
+                latestUserMessage.content = currentContent ? `${currentContent}\n${reminder}` : reminder;
+            }
+            return msgArray;
+        };
+
+        // 格式容错：把模型常见的错误生图写法统一归一为 image###...###
+        const normalizeImageGenTags = (text) => {
+            if (!text) return text;
+            let s = String(text);
+            if (s.indexOf('image') === -1 && s.indexOf('Image') === -1 && s.indexOf('IMAGE') === -1) {
+                return s;
+            }
+            // 1) <image>image###X###</image> 或 <image>X</image> -> image###X###
+            s = s.replace(/<image>\s*(?:image\s*(?:###|:|：)?\s*)?([\s\S]+?)(?:###)?\s*<\/image>/gi, 'image###$1###');
+            // 2) 反引号/代码块包裹 image### 标签 -> 去壳
+            s = s.replace(/`{1,3}\s*(image###[\s\S]*?###)\s*`{1,3}/gi, '$1');
+            // 3) image：### / image: ### -> image###
+            s = s.replace(/\bimage\s*[:：]\s*###/gi, 'image###');
+            // 4) 统一大小写：Image### / IMAGE### / ImAgE### -> image###
+            s = s.replace(/\bimage###/gi, 'image###');
+            return s;
+        };
+
+        // 自动补图：出图校验发现数量不足时，发起一次轻量独立请求，仅补齐缺失的 image### 标签
+        // （补图指令不写历史；补出的标签作为真实图片追加进该条消息并持久化）
+        let _autoFillImagesInFlight = false;
+        const autoFillMissingImages = async (assistantMessage, missingCount) => {
+            if (_autoFillImagesInFlight) return;
+            if (!assistantMessage || missingCount < 1) return;
+            if (!settings.apiUrl || !settings.apiKey) return;
+            const model = (settings.model || '').trim();
+            if (!model) return;
+
+            // 给模型纯净剧情文本：去掉 COT 与已有 image### 标签，避免重复/串味
+            const baseContent = parseCot(assistantMessage.content || '').main || (assistantMessage.content || '');
+            const replyForPrompt = String(baseContent)
+                .replace(/image###[\s\S]*?###/gi, '')
+                .replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, '')
+                .replace(/\n{3,}/g, '\n\n')
+                .trim();
+
+            _autoFillImagesInFlight = true;
+            try {
+                const url = settings.apiUrl.endsWith('/v1') ? `${settings.apiUrl}/chat/completions` : `${settings.apiUrl}/v1/chat/completions`;
+                const response = await fetch(url, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': `Bearer ${settings.apiKey}`
+                    },
+                    body: JSON.stringify({
+                        model,
+                        temperature: 1,
+                        stream: false,
+                        messages: [
+                            {
+                                role: 'system',
+                                content: [
+                                    '你是生图标签助手。根据给定剧情片段，补充贴合当前画面的图片生成标签。',
+                                    `严格只输出 ${missingCount} 行，每行一个标签，格式为：image###英文danbooru风格tag，逗号分隔###`,
+                                    '只能用小写 image 和 ### 包裹，tag 用英文逗号分隔，全部英文；',
+                                    '禁止任何正文、解释、编号、代码块或反引号。多张时每张对应剧情中不同的画面/瞬间。'
+                                ].join('\n')
+                            },
+                            {
+                                role: 'user',
+                                content: `剧情片段：\n${replyForPrompt || '（无具体描述，请根据上下文给出合理画面）'}\n\n请只输出 ${missingCount} 行图片标签。`
+                            }
+                        ]
+                    })
+                });
+                if (!response.ok) return;
+                const data = await response.json();
+                const raw = data?.choices?.[0]?.message?.content || '';
+                const normalized = normalizeImageGenTags(raw);
+                const tags = (normalized.match(/image###[\s\S]*?###/gi) || []).slice(0, missingCount);
+                if (tags.length === 0) return;
+
+                const cur = assistantMessage.content || '';
+                const sep = cur && !cur.endsWith('\n') ? '\n\n' : '';
+                assistantMessage.content = `${cur}${sep}${tags.join('\n')}`;
+                assistantMessage.shouldAnimate = false;
+                if (typeof renderMarkdownCache !== 'undefined' && renderMarkdownCache.clear) renderMarkdownCache.clear();
+                await saveChatHistoryNow();
+                showToast(`已自动补充 ${tags.length} 张图片`, 'success');
+            } catch (e) {
+                console.warn('[AutoFillImages] 自动补图失败:', e);
+            } finally {
+                _autoFillImagesInFlight = false;
+            }
+        };
+
         const setWorldInfoEnabled = (entry, enabled, event) => {
             if (entry?.comment === '自动生图') {
                 const changed = setAutoImageGenEnabled(enabled);
@@ -3513,7 +3705,7 @@ ${content}
         // 辅助函数：当自动生图关闭时，只从发送给模型的上下文里移除可生图替换的内容
         const stripDisabledImageGenContext = (text) => {
             if (!text) return text;
-            if (isAutoImageGenEnabled.value) return text; // 生图开启时保留
+            if (isAutoImageGenEnabled.value || settings.forceImageGen) return text; // 生图开启或强制生图时保留
             return String(text)
                 .replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, '')
                 .replace(/image###([\s\S]*?)###/gi, '')
@@ -3822,6 +4014,11 @@ ${content}
             if (renderMarkdownCache.has(cacheKey)) return renderMarkdownCache.get(cacheKey);
 
             let processed = text;
+
+            // 格式容错：渲染前把错误的生图写法归一化，确保能被 NAI画图正则 命中
+            if (!skipRegex && role === 'assistant' && (isAutoImageGenEnabled.value || settings.forceImageGen)) {
+                processed = normalizeImageGenTags(processed);
+            }
 
             // Apply regex for display (real-time)
             processed = skipRegex ? processed : processRegex(processed, { isDisplay: true, role: role });
@@ -5454,6 +5651,7 @@ ${content}
 
             messages = processMessageInjections(messages);
             messages = appendActiveToolReminderToLatestUserMessage(messages);
+            messages = appendImageGenReminderToLatestUserMessage(messages);
             const activeToolContextPayload = pendingActiveToolContext.value || (activeToolDepth > 0 ? buildActiveToolResultPayload() : '');
             if (activeToolContextPayload) {
                 messages.push({
@@ -6014,6 +6212,31 @@ ${content}
                 if (!activeToolContinued) {
                     resetActiveToolResultContext();
                 }
+
+                // 出图校验：本轮强期望出图时，统计实际生图数量，不足则提示
+                if (!activeToolContinued && !wasCancelled && settings.imageGenValidate
+                    && _pendingImageGenExpectation && assistantMessage) {
+                    const expected = _pendingImageGenExpectation;
+                    const normalized = normalizeImageGenTags(assistantMessage.content || '');
+                    const actual = (normalized.match(/image###[\s\S]*?###/g) || []).length;
+                    if (actual < expected) {
+                        const missing = expected - actual;
+                        if (settings.imageGenAutoFill) {
+                            showToast(`图片不足（${actual}/${expected}），正在自动补 ${missing} 张…`, 'info');
+                            // 异步补图，不阻塞收尾流程
+                            autoFillMissingImages(assistantMessage, missing);
+                        } else {
+                            showToast(
+                                actual === 0
+                                    ? `本轮未生成图片（期望 ${expected} 张），可点击消息旁的「重新生成」重试`
+                                    : `本轮仅生成 ${actual}/${expected} 张图片`,
+                                'warning'
+                            );
+                        }
+                    }
+                }
+                _pendingImageGenExpectation = null;
+
                 const hasCompletedTurns = !activeToolContinued && needsPostGenerationTurns && buildConversationTurnSnapshot().turns.length > 0;
 
                 if (hasCompletedTurns && settings.uiTemplateEnabled && generatedAssistantMessageId) {
@@ -11392,7 +11615,7 @@ image###生成的提示词###
                 enforceSpecialRules();
 
                 // Sync image style rules
-                if (isAutoImageGenEnabled.value) {
+                if (isAutoImageGenEnabled.value || settings.forceImageGen) {
                     updateImageGenRegexState({ enableRegex: true });
                 }
 
@@ -11521,7 +11744,7 @@ image###生成的提示词###
             showUpdateModal, updateCountdown, latestUpdate, closeUpdateModal, isUpdateScrolledToBottom, checkUpdateScroll, // Update Modal
             showConfirmModal, confirmMessage, modelMode, showNoMemoryNeededModal, // Export for template
             isGenerating, isRemoteGenerating, remoteEstimatedTime, isReceiving, isThinking, hasActiveToolInlineWork, activeToolInlineStatusText, isConversationBusy, activeToolContinuationMessageId, activeToolContinuationToolCallId, activeToolContinuationHasResponse, activeNativeReasoning, userInput, modelSearchQuery, activeModelTag, modelTags, characterSearchQuery, availableModels, filteredModels, filteredCharacters,
-            user, settings, apiProviderOptions, selectedApiProvider, isCustomApiProvider, customApiProviderOption, customApiProviderOptions, showApiProviderSelector, selectApiProvider, characters, currentCharacter, currentCharacterIndex, chatHistory, displayedChatMessages, handleChatScroll, presets, presetRoleOptions, fontFamilyOptions, imageStyleOptions, imageSizeOptions, imageGenCountOptions, imageGenProviderOptions, scopeOptions, uiTemplatePlacementOptions, worldInfoPositionOptions, getPresetRoleLabel, getPresetRoleDisplayLabel, getPresetRoleBadgeClass, regexScripts, worldInfo,
+            user, settings, apiProviderOptions, selectedApiProvider, isCustomApiProvider, customApiProviderOption, customApiProviderOptions, showApiProviderSelector, selectApiProvider, characters, currentCharacter, currentCharacterIndex, chatHistory, displayedChatMessages, handleChatScroll, presets, presetRoleOptions, fontFamilyOptions, imageStyleOptions, imageSizeOptions, imageGenCountOptions, imageGenProviderOptions, imageGenAggressivenessOptions, scopeOptions, uiTemplatePlacementOptions, worldInfoPositionOptions, getPresetRoleLabel, getPresetRoleDisplayLabel, getPresetRoleBadgeClass, regexScripts, worldInfo,
             activeTools, activeToolAggressivenessOptions: ACTIVE_TOOL_AGGRESSIVENESS_OPTIONS, getActiveToolAggressivenessLabel, editingActiveTool, normalizeActiveTools, isWebActiveTool, isWorldInfoActiveTool, getWorldInfoAccessMode, getActiveToolDisplayDescription, canConfigureActiveToolResultCount, getActiveToolResultCountMin, getActiveToolResultCountMax,
             getToolCallModeText, hasThinkingOrTools, isMessageThinkingOrRunning, isThinkingSummaryOpen, toggleThinkingSummary, markThinkingSummaryDetailOpened, getTimelineSteps,
             activeRegexCount, activeWorldInfoCount, activeUiTemplateCount, chatRoundStats, totalContextLength,
@@ -11533,6 +11756,7 @@ image###生成的提示词###
             isAutoImageGenEnabled,
             apiStatus, apiLatency, imageGenStatus, imageGenLatency, checkAllStatuses, // Status Exports
             toggleAutoImageGen, setWorldInfoEnabled,
+            toggleForceImageGen, effectiveImageGenCount,
             showNaiRefPanel, naiRefPreviewSrc, setNaiRefMode, handleNaiRefUpload, // NovelAI 官方接口参考图
             currentStyleArtistTags,
             // 图片资源库

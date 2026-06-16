@@ -963,6 +963,33 @@
                                         </path>
                                     </svg>
                                 </button>
+                                <!-- 强制生图按钮 (常驻：开启后每轮强制 AI 出图，直到手动关闭) -->
+                                <button @click="toggleForceImageGen"
+                                    :class="[settings.forceImageGen ? 'bg-rose-500 text-white shadow-rose-500/30 border-rose-500' : 'bg-white text-gray-500 hover:text-rose-600 hover:bg-gray-50 border-gray-200 shadow-sm']"
+                                    class="rounded-full h-8 px-2 flex items-center justify-center gap-1 border transition-all active:scale-95"
+                                    :title="settings.forceImageGen ? ('强制生图已开启：每轮必出 ' + effectiveImageGenCount + ' 张，点此关闭') : '强制生图：开启后每轮强制 AI 在回答中插入图片'">
+                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z">
+                                        </path>
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                            d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"></path>
+                                    </svg>
+                                    <span v-if="settings.forceImageGen"
+                                        class="text-xs font-bold leading-none">×{{ effectiveImageGenCount }}</span>
+                                </button>
+                                <!-- 强制生图张数选择器 (默认跟随全局，可临时改) -->
+                                <select v-if="settings.forceImageGen" v-model.number="settings.forceImageGenCount"
+                                    class="h-8 rounded-full border border-gray-200 bg-white text-xs text-gray-600 px-2 focus:outline-none focus:ring-2 focus:ring-rose-300 shadow-sm cursor-pointer"
+                                    title="强制生图张数（默认跟随全局设置，可临时调整）">
+                                    <option :value="0">跟随全局</option>
+                                    <option :value="1">1 张</option>
+                                    <option :value="2">2 张</option>
+                                    <option :value="3">3 张</option>
+                                    <option :value="4">4 张</option>
+                                    <option :value="5">5 张</option>
+                                    <option :value="6">6 张</option>
+                                </select>
                                 <!-- NovelAI 参考图按钮 (仅在自动生图开启 + NovelAI 官方接口时显示) -->
                                 <div v-if="isAutoImageGenEnabled && settings.imageGenProvider === 'nai' && currentCharacter"
                                     class="relative nai-ref-panel-container">
@@ -2336,6 +2363,50 @@
                                                 button-class="rounded-lg px-3 py-1.5 text-sm text-gray-700 focus:border-teal-400 focus:ring-teal-100"
                                                 menu-class="text-sm">
                                             </custom-select>
+                                        </div>
+
+                                        <!-- 生图积极度 -->
+                                        <div
+                                            class="bg-gray-50/60 p-4 rounded-xl border border-gray-100 hover:bg-white hover:border-gray-200 hover:shadow-sm transition-all duration-200 flex flex-col justify-center">
+                                            <label
+                                                class="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-2">生图积极度</label>
+                                            <custom-select v-model="settings.imageGenAggressiveness"
+                                                :options="imageGenAggressivenessOptions"
+                                                button-class="rounded-lg px-3 py-1.5 text-sm text-gray-700 focus:border-teal-400 focus:ring-teal-100"
+                                                menu-class="text-sm">
+                                            </custom-select>
+                                            <p class="mt-1.5 text-[11px] text-gray-400 leading-relaxed">
+                                                控制自动生图开启时 AI 主动出图的倾向：保守仅在你明显要求时，积极每轮常给图，强制每轮必出图。
+                                            </p>
+                                        </div>
+
+                                        <!-- 生图增强开关 -->
+                                        <div
+                                            class="bg-gray-50/60 p-4 rounded-xl border border-gray-100 hover:bg-white hover:border-gray-200 hover:shadow-sm transition-all duration-200 flex flex-col justify-center gap-2">
+                                            <label
+                                                class="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">生图增强</label>
+                                            <label class="flex items-center justify-between cursor-pointer text-sm text-gray-700">
+                                                <span>意图检测（你提到“画/看看”等时加强出图）</span>
+                                                <input type="checkbox" v-model="settings.imageGenIntentDetect"
+                                                    class="w-4 h-4 accent-teal-500 cursor-pointer">
+                                            </label>
+                                            <label class="flex items-center justify-between text-sm text-gray-500">
+                                                <span>格式容错（自动修正错误的生图写法，默认开启）</span>
+                                                <input type="checkbox" :checked="true" disabled
+                                                    class="w-4 h-4 accent-teal-500 opacity-60 cursor-not-allowed">
+                                            </label>
+                                            <label class="flex items-center justify-between cursor-pointer text-sm text-gray-700">
+                                                <span>出图校验（数量不足时提示）</span>
+                                                <input type="checkbox" v-model="settings.imageGenValidate"
+                                                    class="w-4 h-4 accent-teal-500 cursor-pointer">
+                                            </label>
+                                            <label class="flex items-center justify-between cursor-pointer text-sm text-gray-700"
+                                                :class="{ 'opacity-40 pointer-events-none': !settings.imageGenValidate }">
+                                                <span>自动补图（不足时自动补齐缺失张数）</span>
+                                                <input type="checkbox" v-model="settings.imageGenAutoFill"
+                                                    :disabled="!settings.imageGenValidate"
+                                                    class="w-4 h-4 accent-teal-500 cursor-pointer">
+                                            </label>
                                         </div>
                                     </div>
                                 </div>
