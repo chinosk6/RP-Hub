@@ -751,6 +751,12 @@ createApp({
         const currentCharacterIndex = ref(-1);
 
         const chatHistory = ref([]);
+        // 多会话：一张角色卡可拥有多个独立会话（聊天记录/记忆按会话隔离）
+        const chatSessions = ref([]);          // 当前角色的会话列表 [{id, name, createdAt, updatedAt}]
+        const currentSessionId = ref(null);    // 当前激活的会话 id
+        const showSessionPanel = ref(false);
+        const renamingSessionId = ref(null);
+        const renamingSessionName = ref('');
         const CHAT_RENDER_INITIAL_LIMIT = 20;
         const CHAT_RENDER_BATCH_SIZE = 10;
         const chatRenderLimit = ref(CHAT_RENDER_INITIAL_LIMIT);
@@ -1852,16 +1858,106 @@ createApp({
         const getScopedStoredValue = (name, id) => dbGetWithLegacy(scopedStorageKey(name, id), legacyScopedStorageKey(name, id));
         let chatHistorySaveTimer = null;
 
+        // 会话存储 key：有会话 id 时按 `${uuid}::${sessionId}` 隔离，否则退回旧的按角色存储
+        const sessionScopeId = (uuid = currentCharacter.value?.uuid, sessionId = currentSessionId.value) => (
+            sessionId ? `${uuid}::${sessionId}` : uuid
+        );
+
+        const persistSessionIndex = async (char = currentCharacter.value) => {
+            if (!char?.uuid || chatSessions.value.length === 0) return;
+            await setScopedStoredValue('chat_sessions', char.uuid, {
+                activeId: currentSessionId.value,
+                sessions: cloneForStorage(chatSessions.value)
+            }, { clone: false });
+        };
+
+        // 读取角色的会话索引；没有则将旧的单会话数据迁移为第一个会话
+        const ensureCharacterSessions = async (char, fallbackIndex = null) => {
+            const stored = await getScopedStoredValue('chat_sessions', char.uuid);
+            if (stored && Array.isArray(stored.sessions) && stored.sessions.length > 0) {
+                if (!stored.sessions.some(s => s && s.id === stored.activeId)) {
+                    stored.activeId = stored.sessions[0].id;
+                }
+                return stored;
+            }
+            const sessionId = generateUUID();
+            const now = Date.now();
+            const index = { activeId: sessionId, sessions: [{ id: sessionId, name: '对话 1', createdAt: now, updatedAt: now }] };
+            try {
+                let legacyChat = await getScopedStoredValue('chat', char.uuid);
+                if ((!legacyChat || legacyChat.length === 0) && fallbackIndex !== null) {
+                    legacyChat = await getScopedStoredValue('chat', fallbackIndex);
+                }
+                if (legacyChat && legacyChat.length > 0) {
+                    await setScopedStoredValue('chat', `${char.uuid}::${sessionId}`, legacyChat);
+                    await deleteScopedStoredValue('chat', char.uuid);
+                }
+                const legacyMemories = await getScopedStoredValue('memories', char.uuid);
+                if (legacyMemories && legacyMemories.length > 0) {
+                    await setScopedStoredValue('memories', `${char.uuid}::${sessionId}`, legacyMemories);
+                    await deleteScopedStoredValue('memories', char.uuid);
+                }
+                const legacyEmptyKey = getMemoryEmptyTurnsKey(char.uuid);
+                if (memorySettings.emptyTurns && memorySettings.emptyTurns[legacyEmptyKey]) {
+                    memorySettings.emptyTurns[getMemoryEmptyTurnsKey(`${char.uuid}::${sessionId}`)] = memorySettings.emptyTurns[legacyEmptyKey];
+                    delete memorySettings.emptyTurns[legacyEmptyKey];
+                }
+            } catch (e) {
+                console.error('迁移旧会话数据失败:', e);
+            }
+            await setScopedStoredValue('chat_sessions', char.uuid, index);
+            return index;
+        };
+
+        const loadSessionChat = async (char, sessionId) => {
+            try {
+                const savedChat = sessionId ? await getScopedStoredValue('chat', `${char.uuid}::${sessionId}`) : null;
+                if (savedChat && Array.isArray(savedChat) && savedChat.length > 0) {
+                    chatHistory.value = prepareLoadedChatHistoryForDisplay(savedChat);
+                } else {
+                    chatHistory.value = [];
+                    if (char.first_mes) {
+                        chatHistory.value.push({
+                            role: 'assistant',
+                            name: char.name,
+                            content: char.first_mes
+                        });
+                    }
+                }
+            } catch (e) {
+                console.error('Error loading chat history:', e);
+                chatHistory.value = [];
+            }
+        };
+
+        const loadSessionMemories = async (char, sessionId) => {
+            try {
+                const savedMemories = sessionId ? await getScopedStoredValue('memories', `${char.uuid}::${sessionId}`) : null;
+                memories.value = (savedMemories && savedMemories.length > 0) ? prepareMemoriesForRuntime(savedMemories) : [];
+            } catch (e) {
+                console.error('Error loading memories:', e);
+                memories.value = [];
+            }
+            _memoriesLoaded = true;
+        };
+
         const saveChatHistoryNow = async () => {
             if (chatHistorySaveTimer) {
                 clearTimeout(chatHistorySaveTimer);
                 chatHistorySaveTimer = null;
             }
             if (currentCharacterIndex.value < 0 || !currentCharacter.value || !currentCharacter.value.uuid) return;
+            // 切换角色/会话数据尚未加载完时禁止写入，防止把旧会话内容写到新 key 下
+            if (_isApplyingCharacterScopedData) return;
 
             try {
                 const historyToSave = cloneForStorage(chatHistory.value);
-                await setScopedStoredValue('chat', currentCharacter.value.uuid, historyToSave, { clone: false });
+                await setScopedStoredValue('chat', sessionScopeId(), historyToSave, { clone: false });
+                const session = chatSessions.value.find(s => s.id === currentSessionId.value);
+                if (session) {
+                    session.updatedAt = Date.now();
+                    await persistSessionIndex();
+                }
             } catch (e) {
                 console.error('Failed to save chat history:', e);
             }
@@ -1889,8 +1985,10 @@ createApp({
 
         const saveMemoriesNow = async () => {
             if (!_memoriesLoaded || !currentCharacter.value?.uuid) return;
+            // 切换角色/会话数据尚未加载完时禁止写入，防止把旧会话记忆写到新 key 下
+            if (_isApplyingCharacterScopedData) return;
             if (!db) await initDB();
-            await setScopedStoredValue('memories', currentCharacter.value.uuid, await compactMemoriesForStorageAsync(memories.value), { clone: false });
+            await setScopedStoredValue('memories', sessionScopeId(), await compactMemoriesForStorageAsync(memories.value), { clone: false });
         };
 
         const saveWorldInfoStateNow = async () => {
@@ -2372,7 +2470,7 @@ createApp({
 
             _autoFillImagesInFlight = true;
             try {
-                const url = settings.apiUrl.endsWith('/v1') ? `${settings.apiUrl}/chat/completions` : `${settings.apiUrl}/v1/chat/completions`;
+                const url = getOpenAICompatUrl('chat/completions');
                 const response = await fetch(url, {
                     method: 'POST',
                     headers: {
@@ -4242,7 +4340,7 @@ ${content}
         const fetchModels = async (isManual = false) => {
             try {
                 if (isManual) showToast('正在获取模型列表...', 'info');
-                const url = settings.apiUrl.endsWith('/v1') ? `${settings.apiUrl}/models` : `${settings.apiUrl}/v1/models`;
+                const url = getOpenAICompatUrl('models');
                 const response = await fetch(url, {
                     headers: { 'Authorization': `Bearer ${settings.apiKey}` }
                 });
@@ -4300,7 +4398,7 @@ ${content}
                 const id = setTimeout(() => controller.abort(), 10000);
                 const startTime = performance.now();
 
-                const url = settings.apiUrl.endsWith('/v1') ? `${settings.apiUrl}/models` : `${settings.apiUrl}/v1/models`;
+                const url = getOpenAICompatUrl('models');
                 const response = await fetch(url, {
                     headers: { 'Authorization': `Bearer ${settings.apiKey}` },
                     signal: controller.signal
@@ -4459,7 +4557,7 @@ ${content}
         };
 
         const clearChat = () => {
-            confirmAction('确定要清空聊天记录吗？记忆也将一并清空，此操作无法撤销。', () => {
+            confirmAction('确定要清空当前会话的聊天记录吗？该会话的记忆也将一并清空，此操作无法撤销。', () => {
                 abortUiTemplateUpdate();
                 resetChatRenderWindow();
                 chatHistory.value = [];
@@ -4474,6 +4572,141 @@ ${content}
                 resetUiTemplateRuntimeState();
                 saveData();
                 showToast('聊天记录、记忆和变量记录已清空', 'success');
+            });
+        };
+
+        // ===== 会话管理：新建 / 切换 / 重命名 / 删除 =====
+        const currentSessionName = computed(() => chatSessions.value.find(s => s.id === currentSessionId.value)?.name || '');
+
+        const suggestSessionName = () => {
+            let n = chatSessions.value.length + 1;
+            while (chatSessions.value.some(s => s.name === `对话 ${n}`)) n++;
+            return `对话 ${n}`;
+        };
+
+        const createChatSession = async () => {
+            const char = currentCharacter.value;
+            if (!char || !char.uuid) return;
+            if (isConversationBusy.value) {
+                showToast('正在生成中，请稍后再新建会话', 'warning');
+                return;
+            }
+            await flushPendingChatHistorySave();
+            await saveChatHistoryNow();
+            await saveMemoriesNow();
+            abortUiTemplateUpdate();
+            const now = Date.now();
+            const session = { id: generateUUID(), name: suggestSessionName(), createdAt: now, updatedAt: now };
+            chatSessions.value.push(session);
+            currentSessionId.value = session.id;
+            resetChatRenderWindow();
+            chatHistory.value = [];
+            if (char.first_mes) {
+                chatHistory.value.push({
+                    role: 'assistant',
+                    name: char.name,
+                    content: char.first_mes
+                });
+            }
+            memories.value = [];
+            await persistSessionIndex();
+            await saveChatHistoryNow();
+            await saveMemoriesNow();
+            showSessionPanel.value = false;
+            await scrollChatToBottom();
+            showToast(`已创建新会话「${session.name}」`, 'success');
+        };
+
+        const switchChatSession = async (sessionId) => {
+            const char = currentCharacter.value;
+            if (!char || !char.uuid || sessionId === currentSessionId.value) {
+                showSessionPanel.value = false;
+                return;
+            }
+            if (!chatSessions.value.some(s => s.id === sessionId)) return;
+            if (isConversationBusy.value) {
+                stopGeneration();
+                const stopped = await waitForConversationIdle();
+                await saveChatHistoryNow();
+                if (!stopped) {
+                    showToast('正在停止生成，请稍后再切换会话', 'warning');
+                    return;
+                }
+            }
+            await flushPendingChatHistorySave();
+            await saveChatHistoryNow();
+            await saveMemoriesNow();
+            abortUiTemplateUpdate();
+            currentSessionId.value = sessionId;
+            resetChatRenderWindow();
+            await loadSessionChat(char, sessionId);
+            await loadSessionMemories(char, sessionId);
+            await persistSessionIndex();
+            showSessionPanel.value = false;
+            await scrollChatToBottom();
+        };
+
+        const startRenameSession = (session) => {
+            renamingSessionId.value = session.id;
+            renamingSessionName.value = session.name;
+            nextTick(() => {
+                const input = document.getElementById('session-rename-input');
+                if (input) {
+                    input.focus();
+                    input.select();
+                }
+            });
+        };
+
+        const confirmRenameSession = async () => {
+            const session = chatSessions.value.find(s => s.id === renamingSessionId.value);
+            renamingSessionId.value = null;
+            if (!session) return;
+            const name = (renamingSessionName.value || '').trim();
+            if (name && name !== session.name) {
+                session.name = name;
+                await persistSessionIndex();
+            }
+        };
+
+        const deleteChatSession = (sessionId) => {
+            const char = currentCharacter.value;
+            if (!char || !char.uuid) return;
+            const session = chatSessions.value.find(s => s.id === sessionId);
+            if (!session) return;
+            if (sessionId === currentSessionId.value && isConversationBusy.value) {
+                showToast('正在生成中，请先停止生成再删除当前会话', 'warning');
+                return;
+            }
+            confirmAction(`确定要删除会话「${session.name}」吗？该会话的聊天记录和记忆将一并删除，此操作无法撤销。`, async () => {
+                try {
+                    const removedIndex = chatSessions.value.findIndex(s => s.id === sessionId);
+                    chatSessions.value.splice(removedIndex, 1);
+                    await deleteScopedStoredValue('chat', `${char.uuid}::${sessionId}`);
+                    await deleteScopedStoredValue('memories', `${char.uuid}::${sessionId}`);
+                    if (memorySettings.emptyTurns) {
+                        delete memorySettings.emptyTurns[getMemoryEmptyTurnsKey(`${char.uuid}::${sessionId}`)];
+                    }
+                    if (currentSessionId.value === sessionId) {
+                        abortUiTemplateUpdate();
+                        if (chatSessions.value.length === 0) {
+                            // 始终保留至少一个会话
+                            const now = Date.now();
+                            chatSessions.value.push({ id: generateUUID(), name: '对话 1', createdAt: now, updatedAt: now });
+                        }
+                        const next = chatSessions.value[Math.min(removedIndex, chatSessions.value.length - 1)];
+                        currentSessionId.value = next.id;
+                        resetChatRenderWindow();
+                        await loadSessionChat(char, next.id);
+                        await loadSessionMemories(char, next.id);
+                        await scrollChatToBottom();
+                    }
+                    await persistSessionIndex();
+                    showToast('会话已删除', 'success');
+                } catch (e) {
+                    console.error('Failed to delete chat session:', e);
+                    showToast('删除会话失败', 'error');
+                }
             });
         };
 
@@ -4659,7 +4892,7 @@ ${content}
                 finishUiTemplateStatusAsToast('未选择变量分析模型', 'warning');
                 return false;
             }
-            const url = settings.apiUrl.endsWith('/v1') ? `${settings.apiUrl}/chat/completions` : `${settings.apiUrl}/v1/chat/completions`;
+            const url = getOpenAICompatUrl('chat/completions');
 
             try {
                 const updateRun = startUiTemplateUpdateRun();
@@ -5483,7 +5716,7 @@ ${content}
                             .filter(turn => turn > 0)
                     );
                     const emptyLog = memorySettings.emptyTurns?.[
-                        getMemoryEmptyTurnsKey(currentCharacter.value.uuid)
+                        getMemoryEmptyTurnsKey(sessionScopeId())
                     ] || [];
                     const emptyTurnSet = new Set(emptyLog);
 
@@ -5942,7 +6175,7 @@ ${content}
             };
 
             try {
-                        const url = settings.apiUrl.endsWith('/v1') ? `${settings.apiUrl}/chat/completions` : `${settings.apiUrl}/v1/chat/completions`;
+                        const url = getOpenAICompatUrl('chat/completions');
                         const response = await fetch(url, {
                             method: 'POST',
                             headers: {
@@ -6338,8 +6571,9 @@ ${content}
         const getMemoryEmbeddingModel = () => (memorySettings.embeddingModel || '').trim();
 
         const getOpenAICompatUrl = (endpoint) => {
-            const baseUrl = (settings.apiUrl || '').replace(/\/+$/, '');
-            const apiUrl = baseUrl.endsWith('/v1') ? baseUrl : `${baseUrl}/v1`;
+            const baseUrl = (settings.apiUrl || '').trim().replace(/\/+$/, '');
+            // 仅当地址为纯域名（不带任何路径）时补默认的 /v1；已带路径（如 /v4、/api/v2）的地址按原样使用，不强制拼 v1
+            const apiUrl = /^https?:\/\/[^/]+$/i.test(baseUrl) ? `${baseUrl}/v1` : baseUrl;
             return `${apiUrl}/${endpoint.replace(/^\/+/, '')}`;
         };
 
@@ -9012,8 +9246,7 @@ ${content}
             if (!currentCharacter.value || chatHistory.value.length === 0) return;
 
             if (!memorySettings.emptyTurns) memorySettings.emptyTurns = {};
-            const uuid = currentCharacter.value.uuid;
-            const emptyLogKey = getMemoryEmptyTurnsKey(uuid);
+            const emptyLogKey = getMemoryEmptyTurnsKey(sessionScopeId());
             if (!memorySettings.emptyTurns[emptyLogKey]) memorySettings.emptyTurns[emptyLogKey] = [];
             const emptyLog = memorySettings.emptyTurns[emptyLogKey];
 
@@ -9252,18 +9485,39 @@ ${content}
             reader.readAsText(file);
         };
 
+        // 删除角色的全部会话数据（各会话的聊天记录/记忆 + 会话索引 + 旧版单会话存储）
+        const deleteCharacterChatData = async (char) => {
+            if (!char || !char.uuid) return;
+            try {
+                const stored = await getScopedStoredValue('chat_sessions', char.uuid);
+                const sessions = Array.isArray(stored?.sessions) ? stored.sessions : [];
+                for (const session of sessions) {
+                    await deleteScopedStoredValue('chat', `${char.uuid}::${session.id}`);
+                    await deleteScopedStoredValue('memories', `${char.uuid}::${session.id}`);
+                    if (memorySettings.emptyTurns) {
+                        delete memorySettings.emptyTurns[getMemoryEmptyTurnsKey(`${char.uuid}::${session.id}`)];
+                    }
+                }
+                await deleteScopedStoredValue('chat_sessions', char.uuid);
+            } catch (e) {
+                console.error('Failed to delete character session data:', e);
+            }
+            await deleteScopedStoredValue('chat', char.uuid);
+            await deleteScopedStoredValue('memories', char.uuid);
+        };
+
         const deleteCharacter = (index) => {
             confirmAction('确定要删除这个角色吗？此操作无法撤销。', async () => {
                 try {
                     const char = characters.value[index];
-                    if (char && char.uuid) {
-                        await deleteScopedStoredValue('chat', char.uuid);
-                    }
+                    await deleteCharacterChatData(char);
 
                     characters.value.splice(index, 1);
                     if (currentCharacterIndex.value === index) {
                         currentCharacterIndex.value = -1;
                         chatHistory.value = [];
+                        chatSessions.value = [];
+                        currentSessionId.value = null;
                     } else if (currentCharacterIndex.value > index) {
                         currentCharacterIndex.value--;
                     }
@@ -9316,16 +9570,18 @@ ${content}
 
                     for (const index of indices) {
                         const char = characters.value[index];
-                        if (char && char.uuid) {
-                            await deleteScopedStoredValue('chat', char.uuid);
-                        }
+                        await deleteCharacterChatData(char);
                         characters.value.splice(index, 1);
                     }
 
                     if (currentUUID) {
                         const newIndex = characters.value.findIndex(c => c.uuid === currentUUID);
                         currentCharacterIndex.value = newIndex;
-                        if (newIndex === -1) chatHistory.value = [];
+                        if (newIndex === -1) {
+                            chatHistory.value = [];
+                            chatSessions.value = [];
+                            currentSessionId.value = null;
+                        }
                     } else {
                         currentCharacterIndex.value = -1;
                     }
@@ -10358,23 +10614,18 @@ image###生成的提示词###
                 saveData();
             }
 
-            // Try to load saved chat history for this character
+            // Load session index & active session chat for this character
+            showSessionPanel.value = false;
+            renamingSessionId.value = null;
             try {
-                const savedChat = await getScopedStoredValue('chat', char.uuid);
-                if (savedChat && savedChat.length > 0) {
-                    chatHistory.value = prepareLoadedChatHistoryForDisplay(savedChat);
-                } else {
-                    chatHistory.value = [];
-                    if (char.first_mes) {
-                        chatHistory.value.push({
-                            role: 'assistant',
-                            name: char.name,
-                            content: char.first_mes
-                        });
-                    }
-                }
+                const sessionIndex = await ensureCharacterSessions(char);
+                chatSessions.value = sessionIndex.sessions;
+                currentSessionId.value = sessionIndex.activeId;
+                await loadSessionChat(char, currentSessionId.value);
             } catch (e) {
-                console.error('Error loading chat history:', e);
+                console.error('Error loading chat sessions:', e);
+                chatSessions.value = [];
+                currentSessionId.value = null;
                 chatHistory.value = [];
             }
 
@@ -10436,19 +10687,8 @@ image###生成的提示词###
                 }
             }
 
-            // Load Character Memories
-            try {
-                const savedMemories = await getScopedStoredValue('memories', char.uuid);
-                if (savedMemories && savedMemories.length > 0) {
-                    memories.value = prepareMemoriesForRuntime(savedMemories);
-                } else {
-                    memories.value = [];
-                }
-            } catch (e) {
-                console.error('Error loading memories:', e);
-                memories.value = [];
-            }
-            _memoriesLoaded = true;
+            // Load Character Memories (per session)
+            await loadSessionMemories(char, currentSessionId.value);
 
             currentView.value = 'chat';
             await scrollChatToBottom();
@@ -10866,12 +11106,8 @@ image###生成的提示词###
                                 const char = characters.value[currentCharacterIndex.value];
                                 chatHistory.value = importedChat;
 
-                                // Save to DB
-                                if (char.uuid) {
-                                    await setScopedStoredValue('chat', char.uuid, chatHistory.value);
-                                } else {
-                                    await setScopedStoredValue('chat', currentCharacterIndex.value, chatHistory.value);
-                                }
+                                // 保存到当前激活会话
+                                await saveChatHistoryNow();
 
                                 showToast(`成功为 ${char.name} 导入 ${importedChat.length} 条聊天记录`, 'success');
                             } else {
@@ -10919,7 +11155,14 @@ image###生成的提示词###
             try {
                 let savedChat = null;
                 if (char.uuid) {
-                    savedChat = await getScopedStoredValue('chat', char.uuid);
+                    // 优先导出当前激活会话
+                    const sessionIndex = await getScopedStoredValue('chat_sessions', char.uuid);
+                    if (sessionIndex?.activeId) {
+                        savedChat = await getScopedStoredValue('chat', `${char.uuid}::${sessionIndex.activeId}`);
+                    }
+                    if (!savedChat) {
+                        savedChat = await getScopedStoredValue('chat', char.uuid);
+                    }
                 }
                 if (!savedChat) {
                     savedChat = await getScopedStoredValue('chat', index);
@@ -11561,27 +11804,17 @@ image###生成的提示词###
                 }
                 loadGlobalUiTemplateRuntimeForCharacter(char);
 
-                // Load Chat History for this character
+                // Load session index & active session chat for this character
                 try {
-                    // Try UUID first, fallback to index if migration failed or partial
-                    let savedChat = await getScopedStoredValue('chat', char.uuid);
-                    if (!savedChat) {
-                        savedChat = await getScopedStoredValue('chat', currentCharacterIndex.value);
-                    }
-
-                    if (savedChat && Array.isArray(savedChat) && savedChat.length > 0) {
-                        chatHistory.value = prepareLoadedChatHistoryForDisplay(savedChat);
-                    } else if (char.first_mes) {
-                        chatHistory.value = [{
-                            role: 'assistant',
-                            name: char.name,
-                            content: char.first_mes
-                        }];
-                    } else {
-                        chatHistory.value = [];
-                    }
+                    // 旧数据兼容：ensureCharacterSessions 会依次尝试 UUID / index 旧存储并迁移为第一个会话
+                    const sessionIndex = await ensureCharacterSessions(char, currentCharacterIndex.value);
+                    chatSessions.value = sessionIndex.sessions;
+                    currentSessionId.value = sessionIndex.activeId;
+                    await loadSessionChat(char, currentSessionId.value);
                 } catch (e) {
                     console.error('Error loading chat history on restore:', e);
+                    chatSessions.value = [];
+                    currentSessionId.value = null;
                     chatHistory.value = [];
                 }
 
@@ -11600,19 +11833,8 @@ image###生成的提示词###
                 if (char.recentGenerationTimes) recentGenerationTimes.value = JSON.parse(JSON.stringify(char.recentGenerationTimes));
                 else recentGenerationTimes.value = [];
 
-                // Load Character Memories on restore
-                try {
-                    const savedMemories = await getScopedStoredValue('memories', char.uuid);
-                    if (savedMemories && savedMemories.length > 0) {
-                        memories.value = prepareMemoriesForRuntime(savedMemories);
-                    } else {
-                        memories.value = [];
-                    }
-                } catch (e) {
-                    console.error('Error loading memories on restore:', e);
-                    memories.value = [];
-                }
-                _memoriesLoaded = true;
+                // Load Character Memories on restore (per session)
+                await loadSessionMemories(char, currentSessionId.value);
 
                 // Ensure default regex
                 const defaultRegexName = 'Auto Replace {{user}}';
@@ -11936,6 +12158,8 @@ image###生成的提示词###
             toggleMobileMenu, closeMobileMenu,
             scrollToPreviousMessage, scrollToNextMessage,
             fetchModels, selectModel, sendMessage, autoResizeInput, handleChatInputFocus, handleChatInputBlur, stopGeneration, clearChat, toggleChatFullscreen,
+            chatSessions, currentSessionId, currentSessionName, showSessionPanel, renamingSessionId, renamingSessionName,
+            createChatSession, switchChatSession, deleteChatSession, startRenameSession, confirmRenameSession,
             handleConfirm, handleCancel, // Export handlers
             manualSave,
             copyMessage, deleteMessage, regenerateMessage, printAIRequestLogs,

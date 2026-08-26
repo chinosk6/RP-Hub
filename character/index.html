@@ -3294,7 +3294,7 @@ ${uiTemplatePrompt.value.trim() || '根据当前角色自动设计一个状态�
 
                     try {
                         const baseUrl = api.url.replace(/\/+$/, '');
-                        const apiUrl = baseUrl.endsWith('/v1') ? baseUrl : `${baseUrl}/v1`;
+                        const apiUrl = /^https?:\/\/[^/]+$/i.test(baseUrl) ? `${baseUrl}/v1` : baseUrl; // 纯域名时才补默认 /v1，已带路径的地址不强制拼 v1
                         const model = options.customModels[activeModelType.value] || api.model || uiTemplateModel.value;
                         const response = await fetch(`${apiUrl}/chat/completions`, {
                             method: 'POST',
@@ -3526,7 +3526,7 @@ ${uiTemplatePrompt.value.trim() || '根据当前角色自动设计一个状态�
                         // Let's use the existing stream logic structure but adapted.
 
                         const baseUrl = api.url.replace(/\/+$/, '');
-                        const apiUrl = baseUrl.endsWith('/v1') ? baseUrl : `${baseUrl}/v1`;
+                        const apiUrl = /^https?:\/\/[^/]+$/i.test(baseUrl) ? `${baseUrl}/v1` : baseUrl; // 纯域名时才补默认 /v1，已带路径的地址不强制拼 v1
                         generationStatus.value = '正在等待API响应...';
 
                         console.log('%c[Workshop AI Request]', 'color: #3b82f6; font-weight: bold;', { url: apiUrl, model: api.model });
@@ -4676,7 +4676,7 @@ JSON 字段（世界书/正则脚本）必须输出为合法的 JSON 数组，**
 
                         try {
                             const baseUrl = api.url.replace(/\/+$/, '');
-                            const apiUrl = baseUrl.endsWith('/v1') ? baseUrl : `${baseUrl}/v1`;
+                            const apiUrl = /^https?:\/\/[^/]+$/i.test(baseUrl) ? `${baseUrl}/v1` : baseUrl; // 纯域名时才补默认 /v1，已带路径的地址不强制拼 v1
                             if (!isRetry) generationStatus.value = '正在等待API响应...';
 
                             console.log('%c[Workshop AI Request]', 'color: #3b82f6; font-weight: bold;', { url: apiUrl, model: api.model });
